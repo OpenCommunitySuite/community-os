@@ -9,7 +9,6 @@ import re
 import socket
 import socketserver
 import struct
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -17,6 +16,8 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
+
+from build_context import DOCKERFILE, snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "communityos-test-stand"
@@ -152,24 +153,32 @@ class Docker:
                 time.sleep(1)
         raise RuntimeError("Stand PostgreSQL did not become ready")
 
-    def build(self, tag):
-        from retention import cleanup, require_free_space
-        cleanup(self, apply=True)
-        if self.call("GET", f"/containers/{PREFIX}-postgres/json", missing=True):
-            require_free_space(self)
-        files = subprocess.check_output(["git", "ls-files", "-z", "--", "src"], cwd=ROOT).decode().split("\0")
-        files += [".dockerignore", "global.json", "Directory.Build.props", "Directory.Packages.props",
-                  "ops/test-stand/Dockerfile"]
-        with tempfile.TemporaryFile() as archive:
-            with tarfile.open(fileobj=archive, mode="w") as tar:
-                for item in sorted(set(filter(None, files))):
-                    tar.add(ROOT / item, arcname=item, recursive=False)
+    def build(self, tag, *, manifest_path=None, isolated=False):
+        expected = None
+        additions = []
+        if manifest_path is not None:
+            expected = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(expected, dict) or "additions" not in expected:
+                raise ValueError("Invalid build manifest")
+            additions = expected["additions"]
+        # The Windows stand workspace may be the only writable directory.
+        with tempfile.TemporaryFile(dir=ROOT) as archive:
+            manifest = snapshot(ROOT, additions, archive=archive, expected=expected)
+            print(f"Build base HEAD: {manifest['base_head']}", flush=True)
+            print(f"Build context SHA-256: {manifest['context_sha256']}", flush=True)
+            if not isolated:
+                from retention import cleanup, require_free_space
+                cleanup(self, apply=True)
+                if self.call("GET", f"/containers/{PREFIX}-postgres/json", missing=True):
+                    require_free_space(self)
             size = archive.tell()
             archive.seek(0)
             connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
             try:
-                query = urlencode({"dockerfile": "ops/test-stand/Dockerfile", "t": tag, "version": "1", "rm": "true"})
-                connection.request("POST", "/build?" + query, archive, {
+                query = {"dockerfile": DOCKERFILE, "t": tag, "version": "1", "rm": "true"}
+                if isolated:
+                    query["forcerm"] = "true"
+                connection.request("POST", "/build?" + urlencode(query), archive, {
                     "Content-Type": "application/x-tar", "Content-Length": str(size),
                 })
                 response = connection.getresponse()
@@ -448,6 +457,11 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build")
     build.add_argument("tag")
+    build.add_argument("--manifest", type=Path)
+    build.add_argument("--isolated", action="store_true", help="Skip shared stand maintenance")
+    capture = commands.add_parser("snapshot", help="Record approved build inputs without Docker")
+    capture.add_argument("--add", action="append", default=[], metavar="PATH")
+    capture.add_argument("--output", required=True, type=Path)
     database = commands.add_parser("database")
     database.add_argument("config", type=Path)
     start = commands.add_parser("up")
@@ -462,7 +476,17 @@ def main():
     if args.command == "build":
         if not re.fullmatch(r"communityos-test-stand:[a-zA-Z0-9_.-]+", args.tag):
             parser.error("Use a communityos-test-stand tag")
-        docker.build(args.tag)
+        if args.isolated and not args.tag.startswith(f"{PREFIX}:probe-"):
+            parser.error("Use a unique communityos-test-stand:probe-... tag with --isolated")
+        docker.build(args.tag, manifest_path=args.manifest, isolated=args.isolated)
+    elif args.command == "snapshot":
+        if (args.output.parent.resolve() != ROOT
+                or not re.fullmatch(r"stand-build-[a-zA-Z0-9_.-]+\.json", args.output.name)):
+            parser.error("Write the manifest to stand-build-*.json in the worktree root")
+        manifest = snapshot(ROOT, args.add)
+        with args.output.open("x", encoding="utf-8") as output:
+            json.dump(manifest, output, ensure_ascii=False, indent=2)
+            output.write("\n")
     elif args.command == "database":
         start_database(docker, read_config(args.config))
     elif args.command == "up":
@@ -482,6 +506,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # Docker progress can contain characters outside the Windows redirected output encoding.
+    sys.stdout.reconfigure(errors="backslashreplace")
     try:
         main()
     except KeyboardInterrupt:

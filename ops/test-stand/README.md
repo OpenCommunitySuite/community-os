@@ -313,6 +313,30 @@ python -m unittest discover -s ops/test-stand -p 'test_opening_reconciliation.py
 
 Команда не принимает реальные данные и ничего не записывает в финансовый учёт. Это автономный пример по [сценарию I‑5](../../docs/implementation/I5_OPENING_FINANCIAL_RECONCILIATION.md), а не проверка приложения, доступа, транзакций или исторической миграции. Браузерная приёмка к этому прогону неприменима. Тесты примера включены в GitHub CI.
 
+## Сквозная проверка сметы и расходов I‑5
+
+Запускайте `check_budget_expenses.py` из чистого checkout на закрытом синтетическом стенде с применёнными миграциями и штатными правами Web. Нужны локальный SSH-туннель Docker на порту 23750, существующий Web-шаблон с меткой стенда, сертификатом и `CommunityRegister__SyntheticStandEnabled=true`, а также Python, Node, Playwright и Edge. Web-шаблон может быть остановлен. Для Windows задайте `TEMP` и `TMP` процесса на отдельный доступный временный каталог, проверьте его через `node -p "require('node:os').tmpdir()"` и при необходимости укажите `NODE_PATH` на установленный Playwright.
+
+Соберите образ из дерева проверяемого коммита. Например, в PowerShell с уже созданным пустым временным каталогом вне репозитория в переменной `$buildDir`:
+
+```powershell
+$revision = git rev-parse HEAD
+$image = 'communityos-test-stand:budget-' + $revision.Substring(0, 12)
+$srcArchive = Join-Path $buildDir 'source.tar'
+$context = New-Item -ItemType Directory (Join-Path $buildDir 'context')
+git archive --output=$srcArchive $revision .dockerignore global.json Directory.Build.props Directory.Packages.props src ops/test-stand/Dockerfile
+tar -xf $srcArchive -C $context.FullName
+docker -H tcp://127.0.0.1:23750 build --label "org.opencontainers.image.revision=$revision" -f (Join-Path $context.FullName 'ops/test-stand/Dockerfile') -t $image $context.FullName
+```
+
+```powershell
+python ops/test-stand/check_budget_expenses.py --image $image --template-container <synthetic-web-container> --node <absolute-path-to-node.exe> --screenshot <new-absolute-path-outside-repository.png>
+```
+
+Обёртка выводит SHA checkout, SHA исходников образа и его ID. Образ предыдущего коммита допустим, когда исходники приложения и входы сборки совпадают. Для каждого прогона создаются два синтетических сообщества, три тестовые сессии и отдельный Web-контейнер. Бухгалтер заполняет формы в Edge, затем сверяет с сервером историю и отчёт. Ожидаются 1500/1000/500 грн по ремонту, 200 грн факта по обслуживанию, остаток 200 грн при частичном распределении и отдельный расход 75 грн за пределами периода сметы. Точный повтор использует тело первого подтверждения с тем же ключом, а запрос на 1201 грн отправляется серверу после проверки блокировки кнопки в интерфейсе. Сессия читателя проверяет три отказа записи, обе сессии основного сообщества проверяют изоляцию на существующем расходе соседнего сообщества.
+
+Серверная сверка подтверждает число сохранённых строк, отсутствие допуска на запись у читателя и отсутствие новых платежей и обязательств. После прогона обёртка удаляет контейнер и записи только своего синтетического набора. После проверки снимка удалите его и свой временный каталог. Если образ был собран специально для прогона, удалите только его отдельный тег. Сценарий не покрывает отзыв прав во время операции и конкурентное изменение распределения.
+
 ## Ручной реестр I‑1
 
 Для проверки используйте закрытый стенд с синтетическими данными. Соберите новый образ Web и Worker и примените миграции командой `migrate`. Для обновления существующего стенда пересоздайте только контейнеры Web и Worker с новым образом. Сохраните контейнер PostgreSQL и тома. Команда `up` проверяет, что конфигурация существующих контейнеров совпадает с запрошенной.

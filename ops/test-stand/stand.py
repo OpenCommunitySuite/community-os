@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from build_context import DOCKERFILE, snapshot
+from build_context import DOCKERFILE, MIGRATION_NAME, snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "communityos-test-stand"
@@ -248,7 +248,7 @@ def migrate(docker, postgres, database, module):
     for migration in sorted(directory.glob("*.sql")):
         payload = migration.read_bytes()
         sql = payload.decode("utf-8-sig").strip()
-        if not re.fullmatch(r"[0-9]{3}_[a-z_]+\.sql", migration.name) or not sql.startswith("BEGIN;") or not sql.endswith("COMMIT;"):
+        if not MIGRATION_NAME.fullmatch(migration.name) or not sql.startswith("BEGIN;") or not sql.endswith("COMMIT;"):
             raise RuntimeError(f"Unsupported migration format: {migration.name}")
         digest = hashlib.sha256(sql.replace("\r\n", "\n").encode()).hexdigest()
         old = psql(docker, postgres, database,

@@ -17,8 +17,9 @@ class BuildContextTests(unittest.TestCase):
     removed = "src/CommunityOS.Web/Removed.cs"
     additions = {
         "src/CommunityOS.Web/New.cs": b"record New;\r\n",
-        "src/CommunityOS.PlatformApp/src/New.tsx": b"export const New = <div />;\n",
-        "src/CommunityOS.Modules.Community/Infrastructure/Migrations/999_new.sql": b"BEGIN;\nCOMMIT;\n",
+        "src/CommunityOS.PlatformApp/New.tsx": b"export const New = <div />;\n",
+        "src/CommunityOS.PlatformApp/new-model.ts": b"export type NewModel = { id: string };\n",
+        "src/CommunityOS.Modules.Community/Infrastructure/Migrations/999_new_v2.sql": b"BEGIN;\nCOMMIT;\n",
     }
 
     def setUp(self):
@@ -118,6 +119,13 @@ class BuildContextTests(unittest.TestCase):
         self.write("src/CommunityOS.Web/appsettings.Development.json", b"{}")
         with self.assertRaisesRegex(ValueError, "Unsupported"):
             self.archive()
+
+    def test_unsupported_frontend_and_migration_additions_fail(self):
+        for name in ("src/CommunityOS.PlatformApp/src/New.tsx",
+                     "src/CommunityOS.Modules.Community/Infrastructure/Migrations/999_new__v2.sql",
+                     "src/CommunityOS.Modules.Community/Infrastructure/Migrations/999_new_.sql"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Unsupported new"):
+                self.archive([name])
 
     def test_index_entries_do_not_bypass_approval_or_ignore_rules(self):
         added = next(iter(self.additions))

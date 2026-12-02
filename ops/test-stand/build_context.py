@@ -29,6 +29,8 @@ GENERATED_DIRS = ("bin", "obj", "node_modules", "dist")
 ARTIFACT_DIRS = set(GENERATED_DIRS) | {"logs", "testresults", "coverage"}
 RESERVED = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", re.IGNORECASE)
 PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+# Keep Community migration names compatible with the stand/pr publisher.
+MIGRATION_NAME = re.compile(r"[0-9]{3}_[a-z0-9]+(?:_[a-z0-9]+)*\.sql")
 
 
 def git(root, *args):
@@ -82,11 +84,11 @@ def validate_addition(path):
     suffix = PurePosixPath(path).suffix
     if project in DOTNET_PROJECTS and suffix == ".cs":
         return
-    if project == FRONTEND and parts[0] == "src" and len(parts) > 1 and suffix in {".ts", ".tsx"}:
+    if project == FRONTEND and len(parts) == 1 and suffix in {".ts", ".tsx"}:
         return
     if (project in {"CommunityOS.Modules.Community", "CommunityOS.Modules.Platform"}
             and parts[:-1] == ["Infrastructure", "Migrations"]
-            and re.fullmatch(r"[0-9]{3}_[a-z_]+\.sql", parts[-1])):
+            and MIGRATION_NAME.fullmatch(parts[-1])):
         return
     raise ValueError(f"Unsupported new build input: {path!r}")
 

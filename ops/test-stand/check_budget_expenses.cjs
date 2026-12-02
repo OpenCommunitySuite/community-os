@@ -27,9 +27,9 @@ function button(scope, name) {
 }
 
 async function openDetails(scope, name) {
-  const details = scope.locator('details').filter({ has: scope.getByText(name, { exact: true }) });
-  await details.locator(':scope > summary').filter({ hasText: name }).click();
-  return details;
+  const summary = scope.locator('summary:text-is(' + JSON.stringify(name) + ')');
+  await summary.click();
+  return summary.locator('..');
 }
 
 async function read(page, path, status = 200) {
@@ -91,7 +91,7 @@ async function openSession(browser, role, target, writable, errors) {
   assert.equal(grant.id, target);
   assert.equal(grant.canReadBilling, true);
   for (const permission of permissionNames) assert.equal(grant[permission], writable, permission);
-  await page.getByLabel('Громада', { exact: true }).selectOption(target);
+  await page.getByRole('combobox').first().selectOption(target);
   return page;
 }
 
@@ -120,16 +120,16 @@ async function checkBudget(page, section, fact, unallocated) {
     [title, basis, '2026-01-01', '2026-01-31']);
   const plan = { [repair]: [1500, 1000, 500], [maintenance]: [300, fact - 1000, 1300 - fact] };
   assert.equal(report.items.length, 2);
+  await section.getByText('Нерозподілені витрати спільноти за період: ' + money.format(unallocated), { exact: true }).waitFor();
   for (const item of report.items) {
     const values = [item.amount, item.actual, item.variance];
     assert.deepEqual(values, plan[item.designation]);
-    const row = section.getByRole('row').filter({ has: section.getByRole('rowheader', { name: item.designation, exact: true }) });
+    const row = section.getByRole('rowheader', { name: item.designation, exact: true }).locator('..');
     await row.getByRole('cell').nth(2).waitFor();
     assert.deepEqual(await row.getByRole('cell').allTextContents(), values.map(value => money.format(value)));
   }
   assert.deepEqual([report.plannedTotal, report.actualTotal, report.variance, report.periodUnallocated],
     [1800, fact, 1800 - fact, unallocated]);
-  await section.getByText('Нерозподілені витрати спільноти за період: ' + money.format(unallocated), { exact: true }).waitFor();
   return reports;
 }
 
@@ -200,7 +200,7 @@ async function run() {
     console.log('PASS: partial distribution 1000 UAH and persisted remainder 200 UAH in UI and server report');
 
     await fill(distribution, { [title + ' · ' + maintenance]: '200' });
-    const allocationRequest = await clickFor(page, confirm, path, 'POST', 'Allocated');
+    await clickFor(page, confirm, path, 'POST', 'Allocated');
     await distribution.getByText('Розподіл збережено.', { exact: true }).waitFor();
     const full = await read(page, path);
     assert.equal(full.history.length, 2);
@@ -244,8 +244,9 @@ async function run() {
     assert.deepEqual(await clickFor(reader, button(readerDistribution, 'Оновити розподіл'), path, 'GET'), full);
     for (const label of ['Зареєструвати кошторис', 'Визнати витрату', 'Підтвердити розподіл'])
       assert.equal(await button(reader, label).count(), 0);
-    for (const [endpoint, request] of [[budgetPath, budgetRequest], [expensePath, recognized.request], [path, allocationRequest]]) {
-      const payload = JSON.parse(request);
+    const writes = [[budgetPath, JSON.parse(budgetRequest)], [expensePath, JSON.parse(recognized.request)],
+      [path, { previousId: full.history[0].id, parts: full.history[0].parts }]];
+    for (const [endpoint, payload] of writes) {
       await post(reader, endpoint, { ...payload, requestId: randomUUID() }, 403);
     }
     assert.deepEqual(await read(reader, budgetPath), beforeBudgets);

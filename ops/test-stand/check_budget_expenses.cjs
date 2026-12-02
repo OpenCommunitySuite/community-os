@@ -14,7 +14,6 @@ const budgetPath = base + '/budgets';
 const expensePath = base + '/expenses';
 const communitiesPath = '/community/register/communities';
 const permissionNames = ['canRegisterBudget', 'canRecognizeExpense', 'canAllocateExpense'];
-const money = new Intl.NumberFormat('uk-UA', { style: 'currency', currency: 'UAH' });
 const title = 'Синтетичний кошторис I-5';
 const basis = 'Синтетичний протокол';
 const repair = 'Ремонт';
@@ -61,6 +60,16 @@ async function clickFor(page, target, path, method, outcome) {
 async function fill(scope, fields) {
   for (const [label, value] of Object.entries(fields))
     await scope.getByLabel(label, { exact: true }).fill(value);
+}
+
+function currency(page, amount) {
+  return page.evaluate(amount => new Intl.NumberFormat('uk-UA', { style: 'currency', currency: 'UAH' }).format(amount),
+    amount);
+}
+
+async function checkRemainder(page, scope, label, amount) {
+  const expected = label + ' ' + await currency(page, amount);
+  await scope.getByText(expected, { exact: true }).waitFor();
 }
 
 async function openSession(browser, role, target, writable, errors) {
@@ -120,13 +129,14 @@ async function checkBudget(page, section, fact, unallocated) {
     [title, basis, '2026-01-01', '2026-01-31']);
   const plan = { [repair]: [1500, 1000, 500], [maintenance]: [300, fact - 1000, 1300 - fact] };
   assert.equal(report.items.length, 2);
-  await section.getByText('Нерозподілені витрати спільноти за період: ' + money.format(unallocated), { exact: true }).waitFor();
+  await checkRemainder(page, section, 'Нерозподілені витрати спільноти за період:', unallocated);
   for (const item of report.items) {
     const values = [item.amount, item.actual, item.variance];
     assert.deepEqual(values, plan[item.designation]);
     const row = section.getByRole('rowheader', { name: item.designation, exact: true }).locator('..');
     await row.getByRole('cell').nth(2).waitFor();
-    assert.deepEqual(await row.getByRole('cell').allTextContents(), values.map(value => money.format(value)));
+    assert.deepEqual(await row.getByRole('cell').allTextContents(),
+      await Promise.all(values.map(value => currency(page, value))));
   }
   assert.deepEqual([report.plannedTotal, report.actualTotal, report.variance, report.periodUnallocated],
     [1800, fact, 1800 - fact, unallocated]);
@@ -195,7 +205,7 @@ async function run() {
     assert.equal(partial.history.length, 1);
     assert.deepEqual(amounts(partial.history[0]), { [repairId]: 1000 });
     assert.equal(partial.amount - partial.history[0].parts[0].amount, 200);
-    await distribution.getByText('Нерозподілено: ' + money.format(200), { exact: true }).waitFor();
+    await checkRemainder(page, distribution, 'Нерозподілено:', 200);
     await checkBudget(page, budgets, 1000, 200);
     console.log('PASS: partial distribution 1000 UAH and persisted remainder 200 UAH in UI and server report');
 
@@ -206,16 +216,16 @@ async function run() {
     assert.equal(full.history.length, 2);
     assert.deepEqual(full.history[1], partial.history[0]);
     assert.deepEqual(amounts(full.history[0]), { [repairId]: 1000, [maintenanceId]: 200 });
-    await distribution.getByText('Нерозподілено: ' + money.format(0), { exact: true }).waitFor();
+    await checkRemainder(page, distribution, 'Нерозподілено:', 0);
 
     const unbudgeted = await recognize(page, expenses, expenseInput(outside, '2026-02-01', 75));
     const outsidePath = expensePath + '/' + unbudgeted.id + '/distribution';
     const outsideRow = expenses.getByRole('row', { name: new RegExp(outside) });
-    await outsideRow.getByRole('cell', { name: money.format(75), exact: true }).waitFor();
+    await outsideRow.getByRole('cell', { name: await currency(page, 75), exact: true }).waitFor();
     const outsideDistribution = await openDetails(outsideRow, 'Розподіл витрати');
     const outsideRead = await clickFor(page, button(outsideDistribution, 'Оновити розподіл'), outsidePath, 'GET');
     assert.deepEqual([outsideRead.amount, outsideRead.items, outsideRead.history], [75, [], []]);
-    await outsideDistribution.getByText('Нерозподілено: ' + money.format(75), { exact: true }).waitFor();
+    await checkRemainder(page, outsideDistribution, 'Нерозподілено:', 75);
     const beforeBudgets = await checkBudget(page, budgets, 1200, 0);
     const beforeExpenses = await read(page, expensePath);
     assert.equal(beforeExpenses.length, 2);
@@ -229,7 +239,7 @@ async function run() {
       parts: [{ budgetItemId: repairId, amount: 1000 }, { budgetItemId: maintenanceId, amount: 201 }] },
     400, 'InvalidParts');
     assert.deepEqual(await clickFor(page, refresh, path, 'GET'), full);
-    await distribution.getByText('Нерозподілено: ' + money.format(0), { exact: true }).waitFor();
+    await checkRemainder(page, distribution, 'Нерозподілено:', 0);
     assert.deepEqual(await read(page, budgetPath), beforeBudgets);
     assert.deepEqual(await read(page, expensePath), beforeExpenses);
     assert.deepEqual(await read(page, outsidePath), outsideRead);

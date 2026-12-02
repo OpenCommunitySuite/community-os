@@ -53,8 +53,8 @@ internal static class CommunityPaymentWeb
                 Results.StatusCode(403), token, payment: new(input.RequestId, digest));
         });
         routes.MapGet("/", (Guid community, HttpContext http, CancellationToken token) =>
-            access.WithAccessAsync<IResult>(http.Request.Cookies[PlatformWeb.Cookie], community, RegisterPermission.ReadBilling,
-                async _ => Results.Ok(await store.PaymentDeskAsync(community, token)), Results.StatusCode(403), token));
+            CommunityBillingWeb.ReadCurrentAsync(access, http, community,
+                async () => Results.Ok(await store.PaymentDeskAsync(community, token)), token));
         routes.MapPost("/record", (Guid community, PaymentInput input, HttpContext http, CancellationToken token) =>
             ReceiptAsync(community, input, http, token, false));
         routes.MapPost("/accept-cash", (Guid community, PaymentInput input, HttpContext http, CancellationToken token) =>

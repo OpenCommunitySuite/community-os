@@ -1,16 +1,19 @@
 """Run I-3/I-4/I-5 reconciliation in a disposable synthetic Docker stand."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import hashlib
+import http.client
+import json
 import os
 from pathlib import Path
 import re
 import secrets
+import ssl
 import subprocess
 import sys
 import threading
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import uuid
 
 sys.dont_write_bytecode = True
@@ -173,6 +176,91 @@ def verify_ledger(register, platform):
     print('\n'.join(obligations + payments), flush=True)
 
 
+def verify_as_of(origin, tls, reader_cookie, community, other_community, reader_account, platform, register):
+    period = register("SELECT id FROM community_billing.posted_period;")
+    account = register("SELECT id FROM community_register.personal_account WHERE number='WATER-001';")
+    missing = uuid.uuid4()
+    dates = 'from=2026-01-01&until=2026-01-03'
+    paths = {
+        '/water-accounts': 200, '/periods': 200,
+        f'/periods/{period}/accruals': 200, f'/periods/{period}/reconciliation': 200,
+        f'/periods/{missing}/reconciliation': 404, f'/history?{dates}': 200,
+        '/one-off/accounts': 200, '/one-off/history': 200,
+        '/payments/': 200, '/bank/': 200, '/budgets': 200, '/expenses': 200,
+        f'/expenses/{missing}/distribution': 404,
+    }
+    variants = ('asOf=2026-01-01', 'asOf=invalid', 'asOf=', 'asOf', 'asOf=2026-01-01&ASOF=',
+                'aSoF=2026-01-01', '%61s%4Ff=2026-01-01')
+    server = urlsplit(origin)
+
+    def query(path, key):
+        return path + ('&' if '?' in path else '?') + key
+
+    def get(path, cookie=reader_cookie, scope=community):
+        headers = {'Cookie': f'__Host-communityos-platform={cookie}'} if cookie else {}
+        with closing(http.client.HTTPSConnection(server.hostname, server.port, context=tls, timeout=15)) as client:
+            client.request('GET', f'/community/billing/{scope}{path}', headers=headers)
+            response = client.getresponse()
+            return response.status, response.getheader('Content-Type', ''), response.read()
+
+    def expect_error(path, expected, cookie=reader_cookie, scope=community):
+        status, content_type, body = get(path, cookie, scope)
+        if expected == 400:
+            valid_body = content_type.startswith('application/json') and json.loads(body) == {
+                'outcome': 'unsupported_as_of'}
+        else:
+            valid_body = not body
+        if status != expected or not valid_body:
+            raise RuntimeError(f'{path}: expected safe HTTP {expected}, got HTTP {status}')
+
+    baseline = {}
+    for path, expected in paths.items():
+        baseline[path] = get(path)
+        if baseline[path][0] != expected or get(query(path, 'unrelated=value')) != baseline[path]:
+            raise RuntimeError(f'{path}: current response or unrelated query behavior changed')
+        for variant in variants:
+            expect_error(query(path, variant), 400)
+        for suffix in (None, 'asOf=2026-01-01'):
+            request = query(path, suffix) if suffix else path
+            expect_error(request, 403, cookie=None)
+            for scope in (other_community, missing):
+                expect_error(request, 403, scope=scope)
+
+    def verify_invalid_period_binding():
+        for invalid in ('', 'from=invalid&until=2026-01-03', 'from=2026-01-01&until='):
+            path = '/history?' + invalid
+            for cookie, scope in ((reader_cookie, community), (None, community), (reader_cookie, other_community)):
+                status, _, body = get((path + '&' if invalid else path) + 'asOf=', cookie, scope)
+                if status != 400 or body:
+                    raise RuntimeError('Expected a generic binding error before billing access')
+
+    verify_invalid_period_binding()
+    if get('/history?from=2026-01-02&until=2026-01-03')[0] != 404:
+        raise RuntimeError('Expected no posted period for a different from/until')
+    if get('/periods/not-a-guid/reconciliation?asOf=')[0] != 404:
+        raise RuntimeError('Expected route constraint to reject an invalid period ID')
+
+    calculation_date = '&calculatedOn=2026-01-04&dueOn=2026-01-15&includeWater=true'
+    for excluded in ('/payments/today', f'/preview?{dates}{calculation_date}', f'/water-preview?{dates}&account={account}'):
+        reply = get(excluded)
+        if reply[0] != 200 or get(query(excluded, 'asOf=invalid')) != reply:
+            raise RuntimeError(f'{excluded}: expected unchanged operational response')
+
+    reader = f"WHERE community_id='{community}' AND account_id='{reader_account}'"
+    platform(f'UPDATE platform_provisioning.register_operator SET can_read_billing=false {reader};')
+    try:
+        for path in paths:
+            expect_error(path, 403)
+            expect_error(query(path, 'asOf='), 403)
+        verify_invalid_period_binding()
+    finally:
+        platform(f'UPDATE platform_provisioning.register_operator SET can_read_billing=true {reader};')
+    for path, expected in baseline.items():
+        if get(path) != expected:
+            raise RuntimeError(f'{path}: current response after restoring ReadBilling changed')
+    print('PASS: HTTPS current billing, asOf variants, authorization, binding, and excluded GETs', flush=True)
+
+
 def remove_owned(docker, path):
     resource = docker.call('GET', path + ('/json' if path.startswith('/containers/') else ''), missing=True)
     if resource is None:
@@ -214,7 +302,9 @@ def run(args):
             return stand.psql(docker, postgres, stand.REGISTER, sql, private=True)
 
         writer_account, writer_cookie = new_session(platform, community, partial_payer, True)
-        _, reader_cookie = new_session(platform, community, reader_subject, False)
+        reader_account, reader_cookie = new_session(platform, community, reader_subject, False)
+        other_community = uuid.uuid4()
+        new_session(platform, other_community, uuid.uuid4(), True)
         seed_period(register, community, writer_account, partial_payer)
         seed_second_account(register, community, writer_account, full_payer)
 
@@ -233,6 +323,9 @@ def run(args):
                 before = (fingerprint(platform, platform_schemas), fingerprint(register, register_schemas))
                 if not all(before):
                     raise RuntimeError('Both databases must produce nonempty fingerprints')
+                tls = ssl.create_default_context(cafile=str(args.config.resolve().parent / 'https.pem'))
+                verify_as_of(environment['STAND_ORIGIN'], tls, reader_cookie, community, other_community,
+                             reader_account, platform, register)
                 subprocess.run([*command, 'reports'], env=dict(environment, STAND_COOKIE=reader_cookie),
                                check=True, timeout=180)
                 after = (fingerprint(platform, platform_schemas), fingerprint(register, register_schemas))

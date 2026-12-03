@@ -51,7 +51,7 @@ async function prepare(context) {
   assert.equal(preview.plan.includeWater, true);
   assert.deepEqual(preview.plan.lines.map(row => [row.accountNumber, row.electricity.amountUah, row.fee.amountUah,
     row.water.amountUah]).sort(), [[partial, 480, 25, 50], [full, 160, 25, 35]]);
-  const posted = await request(context, billing + '/post', { period, digest: preview.digest, includeWater: true });
+  const posted = await request(context, billing + '/post?asOf=ignored', { period, digest: preview.digest, includeWater: true });
   assert.equal(posted.outcome, 'Posted');
   assert.deepEqual(posted.result.snapshot, preview.plan);
   const reconciliation = `${billing}/periods/${posted.result.id}/reconciliation`;

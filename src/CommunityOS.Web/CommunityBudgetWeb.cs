@@ -6,8 +6,8 @@ internal static class CommunityBudgetWeb
     public static void Map(RouteGroupBuilder billing, RegisterAccessStore access, PostgresBillingStore store)
     {
         billing.MapGet("/expenses", (Guid community, HttpContext http, CancellationToken token) =>
-            access.WithAccessAsync<IResult>(http.Request.Cookies[PlatformWeb.Cookie], community, RegisterPermission.ReadBilling,
-                async _ => Results.Ok(await store.ExpensesAsync(community, token)), Results.StatusCode(403), token));
+            CommunityBillingWeb.ReadCurrentAsync(access, http, community,
+                async () => Results.Ok(await store.ExpensesAsync(community, token)), token));
         billing.MapPost("/expenses", (Guid community, ExpenseInput input, HttpContext http, CancellationToken token) =>
         {
             if (input.RequestId == Guid.Empty || input.IncurredOn == default ||
@@ -26,9 +26,9 @@ internal static class CommunityBudgetWeb
         });
 
         billing.MapGet("/expenses/{expense:guid}/distribution", (Guid community, Guid expense, HttpContext http, CancellationToken token) =>
-            access.WithAccessAsync<IResult>(http.Request.Cookies[PlatformWeb.Cookie], community, RegisterPermission.ReadBilling,
-                async _ => await store.ExpenseDistributionAsync(community, expense, token) is { } preview
-                    ? Results.Ok(preview) : Results.NotFound(), Results.StatusCode(403), token));
+            CommunityBillingWeb.ReadCurrentAsync(access, http, community,
+                async () => await store.ExpenseDistributionAsync(community, expense, token) is { } preview
+                    ? Results.Ok(preview) : Results.NotFound(), token));
         billing.MapPost("/expenses/{expense:guid}/distribution",
             (Guid community, Guid expense, ExpenseDistributionInput input, HttpContext http, CancellationToken token) =>
             {
@@ -60,8 +60,8 @@ internal static class CommunityBudgetWeb
             });
 
         billing.MapGet("/budgets", (Guid community, HttpContext http, CancellationToken token) =>
-            access.WithAccessAsync<IResult>(http.Request.Cookies[PlatformWeb.Cookie], community, RegisterPermission.ReadBilling,
-                async _ => Results.Ok(await store.BudgetsAsync(community, token)), Results.StatusCode(403), token));
+            CommunityBillingWeb.ReadCurrentAsync(access, http, community,
+                async () => Results.Ok(await store.BudgetsAsync(community, token)), token));
         billing.MapPost("/budgets", (Guid community, BudgetInput input, HttpContext http, CancellationToken token) =>
         {
             if (input.RequestId == Guid.Empty || input.StartsOn == default || input.EndsOn < input.StartsOn ||

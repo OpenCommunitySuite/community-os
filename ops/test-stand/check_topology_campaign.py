@@ -61,6 +61,33 @@ def artifact(directory, name):
     return target
 
 
+def require_paused(dispatcher):
+    mode = plain_path(dispatcher / "mode.txt").read_text(encoding="utf-8-sig").strip()
+    if mode != "paused":
+        raise RuntimeError("BLOCKED: the dispatcher must already be in its paused mode")
+
+
+def require_owner_exited(pid):
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        raise RuntimeError("Invalid recorded campaign owner PID")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        if ctypes.get_last_error() == 87:  # No process with this PID.
+            return
+        raise RuntimeError("BLOCKED: could not check the original campaign process")
+    try:
+        if kernel.WaitForSingleObject(handle, 0) != 0:
+            raise RuntimeError("BLOCKED: the original campaign PID is still in use")
+    finally:
+        kernel.CloseHandle(handle)
+
+
 @contextmanager
 def dispatcher_lease():
     if sys.platform != "win32":
@@ -76,6 +103,7 @@ def dispatcher_lease():
     if handle == wintypes.HANDLE(-1).value:
         raise RuntimeError(f"Cannot acquire the existing dispatch.lock (Win32 {ctypes.get_last_error()})")
     try:
+        require_paused(path.parent)
         dispatcher_id = hashlib.sha256(str(path.parent.resolve()).casefold().encode()).hexdigest()[:16]
         b2 = Path.home() / "community-os-linux-test-state" / dispatcher_id
         if any((b2 / name).exists() for name in ("request.json", "pending.json")):
@@ -114,6 +142,8 @@ class Campaign:
         self.tag = f"{stand.PREFIX}:probe-278-{run_id}"
         self.records = {}
         self.baseline = None
+        self.phase = None
+        self.owner_pid = os.getpid()
 
     def name(self, part):
         if part == "network":
@@ -127,10 +157,27 @@ class Campaign:
     def write_record(self):
         temp = artifact(self.directory, "campaign.json.tmp")
         with temp.open("x", encoding="utf-8") as handle:
-            json.dump(dict(run_id=self.run_id, baseline=self.baseline, records=self.records), handle)
+            json.dump(dict(run_id=self.run_id, baseline=self.baseline, records=self.records,
+                           phase=self.phase, owner_pid=self.owner_pid), handle)
             handle.flush()
             os.fsync(handle.fileno())
         temp.replace(plain_path(self.directory / "campaign.json"))
+
+    @contextmanager
+    def operation(self, phase, *, terminal_rejection=False):
+        previous = self.phase
+        self.phase = phase
+        self.write_record()
+        try:
+            yield
+        except stand.DockerRejected:
+            if terminal_rejection and self.phase == phase:
+                self.phase = previous
+                self.write_record()
+            raise
+        else:
+            self.phase = previous
+            self.write_record()
 
     def inspect_path(self, part, identity=None):
         name = identity or self.name(part)
@@ -181,21 +228,22 @@ class Campaign:
 
     def create(self, part, image=None, environment=(), volume=None, target=None):
         self.reserve(part)
-        labels = self.labels(part)
-        if part == "network":
-            response = self.docker.call("POST", "/networks/create", {
-                "Name": self.name(part), "Driver": "bridge", "Internal": True, "Labels": labels})
-        elif part in VOLUMES:
-            response = self.docker.call("POST", "/volumes/create", {
-                "Name": self.name(part), "Driver": "local", "Labels": labels})
-        else:
-            response = self.docker.call("POST", "/containers/create?" + urlencode({"name": self.name(part)}), {
-                "Image": image, "Env": list(environment), "Labels": labels,
-                "HostConfig": {"NetworkMode": self.name("network"), "Mounts": [
-                    {"Type": "volume", "Source": self.name(volume), "Target": target}],
-                },
-            })
-        return self.pin(part, response["Name" if part in VOLUMES else "Id"])[0]
+        with self.operation(f"create:{part}", terminal_rejection=True):
+            labels = self.labels(part)
+            if part == "network":
+                response = self.docker.call("POST", "/networks/create", {
+                    "Name": self.name(part), "Driver": "bridge", "Internal": True, "Labels": labels})
+            elif part in VOLUMES:
+                response = self.docker.call("POST", "/volumes/create", {
+                    "Name": self.name(part), "Driver": "local", "Labels": labels})
+            else:
+                response = self.docker.call("POST", "/containers/create?" + urlencode({"name": self.name(part)}), {
+                    "Image": image, "Env": list(environment), "Labels": labels,
+                    "HostConfig": {"NetworkMode": self.name("network"), "Mounts": [
+                        {"Type": "volume", "Source": self.name(volume), "Target": target}],
+                    },
+                })
+            return self.pin(part, response["Name" if part in VOLUMES else "Id"])[0]
 
     def remove_image(self):
         query = urlencode({"all": "true", "filters": json.dumps({"label": [f"{LABEL}={self.run_id}"]})})
@@ -216,7 +264,9 @@ class Campaign:
         elif self.records["image"] and self.docker.call("GET", image_ref(self.records["image"]), missing=True):
             raise RuntimeError("Recorded image still exists without its campaign label")
 
-    def cleanup(self):
+    def cleanup(self, *, confirmed_stopped=None):
+        if self.phase is not None and confirmed_stopped != self.run_id:
+            raise RuntimeError(f"BLOCKED: campaign {self.run_id} has unresolved work ({self.phase}); journal retained")
         issues = []
         for part in reversed(PARTS):
             if part not in self.records:
@@ -341,8 +391,12 @@ class Campaign:
         if part != "template":
             self.prepare_web(part)
         ident = self.verify_container(part)
-        self.docker.call("POST", f"/containers/{ident}/start")
+        self.start(part, ident)
         return self.verify_container(part)
+
+    def start(self, part, ident):
+        with self.operation(f"start:{part}", terminal_rejection=True):
+            self.docker.call("POST", f"/containers/{ident}/start")
 
     @contextmanager
     def relay(self, part):
@@ -426,7 +480,10 @@ def operate(args):
             if record["run_id"] != run_id or set(record["records"]) - set(PARTS):
                 raise RuntimeError("Invalid campaign recovery record")
             campaign.records, campaign.baseline = record["records"], record["baseline"]
-            campaign.cleanup()
+            campaign.phase = record.get("phase", "legacy journal")
+            if campaign.phase is not None and args.confirm_stopped == run_id and "owner_pid" in record:
+                require_owner_exited(record["owner_pid"])
+            campaign.cleanup(confirmed_stopped=args.confirm_stopped)
             clear_artifacts(directory)
             print(f"PASS: reconciled campaign {run_id}", flush=True)
             return
@@ -435,13 +492,15 @@ def operate(args):
 
         campaign.baseline = inventory(docker)
         directory.mkdir()
+        campaign.phase = "campaign"
+        campaign.write_record()
         try:
-            campaign.write_record()
             print(f"Campaign ID: {run_id}; build tag: {campaign.tag}", flush=True)
             with measured("Isolated build"):
                 campaign.reserve("image")
-                docker.build(campaign.tag, manifest_path=args.manifest, isolated=True, campaign_id=run_id)
-                image, _ = campaign.pin("image")
+                with campaign.operation("build:image", terminal_rejection=True):
+                    docker.build(campaign.tag, manifest_path=args.manifest, isolated=True, campaign_id=run_id)
+                    image, _ = campaign.pin("image")
                 print(f"Campaign image ID: {image}", flush=True)
             campaign.initialize(*fresh_config(args.powershell, campaign.tag))
             with measured("PostgreSQL initialization"):
@@ -451,7 +510,7 @@ def operate(args):
                 postgres = campaign.create("postgres", campaign.pg_image["Id"], campaign.pg_env,
                                            "postgres-data", "/var/lib/postgresql")
                 campaign.verify_container("postgres")
-                docker.call("POST", f"/containers/{postgres}/start")
+                campaign.start("postgres", postgres)
                 docker.wait_postgres(campaign.verify_container("postgres"))
             print(f"Free bytes before migrations [root, data]: {campaign.space()}", flush=True)
             with measured("Web template preparation"):
@@ -470,12 +529,21 @@ def operate(args):
                     pass
             for name in SCENARIOS:
                 with measured(name):
-                    run_scenario(argparse.Namespace(scenario=name, login=LOGIN, node=args.node), campaign=campaign)
+                    with campaign.operation(f"scenario:{name}"):
+                        run_scenario(argparse.Namespace(scenario=name, login=LOGIN, node=args.node), campaign=campaign)
                     plain_path(directory / (name + ".png")).stat()
             print(f"Free bytes before cleanup [root, data]: {campaign.space()}", flush=True)
+        except stand.DockerRejected:
+            if campaign.phase == "campaign":
+                campaign.phase = None
+                campaign.write_record()
+            raise
         except Exception as error:
             print(f"Campaign stopped: {error}", file=sys.stderr)
             raise
+        else:
+            campaign.phase = None
+            campaign.write_record()
         finally:
             with measured("Cleanup"):
                 campaign.cleanup()
@@ -489,7 +557,11 @@ def main():
     parser.add_argument("--powershell")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--recover", metavar="RUN_ID")
+    parser.add_argument("--confirm-stopped", metavar="RUN_ID",
+                        help="Attest confirmed termination of the original local and Docker work")
     args = parser.parse_args()
+    if args.confirm_stopped and args.confirm_stopped != args.recover:
+        parser.error("--confirm-stopped must match --recover")
     if not args.recover and not (args.node and args.powershell):
         parser.error("--node and --powershell are required for a new campaign")
     try:

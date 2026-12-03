@@ -30,6 +30,10 @@ MIGRATOR = "stand_migrator"
 WEB_ROLE = "stand_web"
 
 
+class DockerRejected(RuntimeError):
+    """A complete Docker response explicitly rejected the operation."""
+
+
 class Docker:
     def __init__(self, port, timeout=900):
         self.port = port
@@ -51,7 +55,12 @@ class Docker:
             if missing and response.status == 404:
                 return None
             if response.status >= 300 and response.status != 304:
-                raise RuntimeError(f"Docker {method} {path.split('?')[0]} returned HTTP {response.status}")
+                operation = path.split("?")[0]
+                creation = operation in ("/containers/create", "/volumes/create", "/networks/create")
+                starting = re.fullmatch(r"/containers/[^/]+/start", operation)
+                rejected = method == "POST" and (creation or starting) and response.status in (400, 404, 409)
+                error = DockerRejected if rejected else RuntimeError
+                raise error(f"Docker {method} {path.split('?')[0]} returned HTTP {response.status}")
             return json.loads(data) if "application/json" in response.getheader("Content-Type", "") else data
         finally:
             connection.close()
@@ -185,13 +194,25 @@ class Docker:
                 })
                 response = connection.getresponse()
                 if response.status != 200:
+                    if campaign_id is not None and response.status in (400, 404, 409):
+                        response.read()
+                        raise DockerRejected(f"Docker build returned HTTP {response.status}")
                     raise RuntimeError(f"Docker build returned HTTP {response.status}")
+                failure, tagged = None, False
                 for line in response:
                     event = json.loads(line)
                     if "error" in event:
-                        raise RuntimeError(event["error"])
+                        if campaign_id is None:
+                            raise RuntimeError(event["error"])
+                        failure = event["error"]
                     if "stream" in event:
-                        print(event["stream"], end="", flush=True)
+                        stream = event["stream"]
+                        tagged |= f"Successfully tagged {tag}" in stream.splitlines()
+                        print(stream, end="", flush=True)
+                if failure is not None:
+                    raise DockerRejected(failure)
+                if campaign_id is not None and not tagged:
+                    raise RuntimeError("Docker build ended without its campaign tag receipt")
             finally:
                 connection.close()
 

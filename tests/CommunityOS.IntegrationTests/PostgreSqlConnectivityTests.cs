@@ -1157,15 +1157,16 @@ public class PostgreSqlConnectivityTests : IAsyncLifetime
         Assert.Equal(1L, await count.ExecuteScalarAsync(cancellationToken));
 
         var plot = entries[0];
+        var revision = Assert.IsType<Guid>(plot.OwnershipRevision);
         var correctOwner = await register.CreateAsync(community, null, "Correct owner", "3", "A-3", cancellationToken);
         var foreignSubject = await register.CreateAsync(otherCommunity, null, "Foreign owner", "1", "A-1", cancellationToken);
         var wrongCommunity = await Assert.ThrowsAsync<PostgresException>(() => register.CorrectOwnerAsync(
-            community, plot.PlotId, plot.OwnershipRevision, foreignSubject, "Test", cancellationToken));
+            community, plot.PlotId, revision, foreignSubject, "Test", cancellationToken));
         Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, wrongCommunity.SqlState);
 
-        Assert.True(await register.CorrectOwnerAsync(community, plot.PlotId, plot.OwnershipRevision,
+        Assert.True(await register.CorrectOwnerAsync(community, plot.PlotId, revision,
             correctOwner, "Incorrect initial entry", cancellationToken));
-        Assert.False(await register.CorrectOwnerAsync(community, plot.PlotId, plot.OwnershipRevision,
+        Assert.False(await register.CorrectOwnerAsync(community, plot.PlotId, revision,
             owner, "Stale command", cancellationToken));
 
         var corrected = (await register.ListAsync(community, cancellationToken))[0];
@@ -1183,6 +1184,69 @@ public class PostgreSqlConnectivityTests : IAsyncLifetime
         Assert.False(await reader.ReadAsync(cancellationToken));
     }
 
+
+    [Fact]
+    public async Task Manual_Register_Persists_Unknown_Owner_With_Operator_And_Scoped_Account()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var source = NpgsqlDataSource.Create(_postgres.GetConnectionString());
+        foreach (var file in new[] { "001_manual_register.sql", "002_ownership_correction.sql",
+            "003_register_import.sql", "004_register_community_scope.sql", "005_manual_addition.sql" })
+        {
+            var sql = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, file), token);
+            await using var migration = source.CreateCommand(sql);
+            await migration.ExecuteNonQueryAsync(token);
+        }
+
+        await using var permissions = source.CreateCommand("""
+            CREATE ROLE registration_runtime NOSUPERUSER NOBYPASSRLS;
+            GRANT USAGE ON SCHEMA community_register TO registration_runtime;
+            GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA community_register TO registration_runtime;
+            GRANT UPDATE (subject_id, revision) ON community_register.ownership TO registration_runtime;
+            """);
+        await permissions.ExecuteNonQueryAsync(token);
+        await using var runtime = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(_postgres.GetConnectionString())
+        {
+            Options = "-c role=registration_runtime",
+            MaxPoolSize = 1,
+            NoResetOnClose = true,
+        }.ConnectionString);
+        var register = new ManualRegister(new PostgresRegisterStore(runtime));
+        var community = Guid.CreateVersion7();
+        var addition = new RegisterAddition(Guid.CreateVersion7(), Guid.CreateVersion7(), Guid.CreateVersion7(), "Test");
+
+        await Assert.ThrowsAsync<ArgumentNullException>(() => register.CreateAsync(community, null, null, "1", "01", token));
+        await Assert.ThrowsAsync<ArgumentException>(() => register.CreateEntryAsync(
+            community, null, "Contradiction", "1", "01", token, addition, ownerUnknown: true));
+        var created = await register.CreateEntryAsync(community, null, null, "1", "01", token, addition, ownerUnknown: true);
+        Assert.NotEqual(created.PlotId, created.AccountId);
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, (await Assert.ThrowsAsync<PostgresException>(() =>
+            register.CreateEntryAsync(community, null, null, "2", "01", token,
+                addition with { AdmissionId = Guid.CreateVersion7() }, ownerUnknown: true))).SqlState);
+
+        var row = Assert.Single(await register.ListAsync(community, token));
+        Assert.Equal((created.PlotId, created.AccountId), (row.PlotId, row.AccountId));
+        Assert.Null(row.OwnerId);
+        Assert.Null(row.OwnerName);
+        Assert.Null(row.OwnershipRevision);
+        Assert.Empty(await register.ListAsync(Guid.CreateVersion7(), token));
+        await using var unscoped = runtime.CreateCommand("SELECT count(*) FROM community_register.plot");
+        Assert.Equal(0L, await unscoped.ExecuteScalarAsync(token));
+        await using var persisted = source.CreateCommand("""
+            SELECT m.admission_id, m.account_id, m.subject_id, m.basis,
+                (SELECT count(*) FROM community_register.subject),
+                (SELECT count(*) FROM community_register.ownership)
+            FROM community_register.manual_addition m
+            JOIN community_register.personal_account a USING (community_id, plot_id)
+            WHERE a.id = $1;
+            """);
+        persisted.Parameters.AddWithValue(created.AccountId);
+        await using var reader = await persisted.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal((addition.AdmissionId, addition.AccountId, addition.SubjectId, addition.Basis, 0L, 0L),
+            (reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3), reader.GetInt64(4), reader.GetInt64(5)));
+        Assert.False(await reader.ReadAsync(token));
+    }
 
     [Fact]
     public async Task Confirmed_Import_Is_Atomic_And_Replay_Safe()
@@ -1413,12 +1477,14 @@ public class PostgreSqlConnectivityTests : IAsyncLifetime
         var imported = Assert.Single(await register.ListAsync(owner.Community, token), entry => entry.PlotId == correctedPlot);
         var newOwner = await register.CreateAsync(owner.Community, null, "Other owner", "03", "003", token);
         var foreignOwner = await register.CreateAsync(Guid.NewGuid(), null, "Foreign owner", "01", "001", token);
-        var correction = new OwnershipCorrection(correctedPlot, imported.OwnershipRevision, newOwner, "Wrong initial link");
+        var correction = new OwnershipCorrection(correctedPlot, Assert.IsType<Guid>(imported.OwnershipRevision),
+            newOwner, "Wrong initial link");
         var corrector = new OwnershipCorrectionActor(Guid.NewGuid(), owner.Account, owner.Subject, "synthetic-correction");
         Assert.Equal(OwnershipCorrectionResult.InvalidOwner, await correctionStore.CorrectAsync(owner.Community,
             correction with { OwnerId = foreignOwner }, corrector, token));
         Assert.Equal(OwnershipCorrectionResult.Unchanged, await correctionStore.CorrectAsync(owner.Community,
-            correction with { OwnerId = imported.OwnerId }, corrector with { AdmissionId = Guid.NewGuid() }, token));
+            correction with { OwnerId = Assert.IsType<Guid>(imported.OwnerId) },
+            corrector with { AdmissionId = Guid.NewGuid() }, token));
         var corrections = await Task.WhenAll(
             correctionStore.CorrectAsync(owner.Community, correction, corrector with { AdmissionId = Guid.NewGuid() }, token),
             correctionStore.CorrectAsync(owner.Community, correction, corrector with { AdmissionId = Guid.NewGuid() }, token));

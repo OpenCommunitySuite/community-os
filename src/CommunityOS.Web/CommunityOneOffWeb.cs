@@ -7,11 +7,11 @@ internal static class CommunityOneOffWeb
     {
         var routes = billing.MapGroup("/one-off");
         routes.MapGet("/accounts", (Guid community, HttpContext http, CancellationToken token) =>
-            access.WithAccessAsync<IResult>(http.Request.Cookies[PlatformWeb.Cookie], community, RegisterPermission.ReadBilling,
-                async _ => Results.Ok(await store.OneOffAccountsAsync(community, token)), Results.StatusCode(403), token));
+            CommunityBillingWeb.ReadCurrentAsync(access, http, community,
+                async () => Results.Ok(await store.OneOffAccountsAsync(community, token)), token));
         routes.MapGet("/history", (Guid community, HttpContext http, CancellationToken token) =>
-            access.WithAccessAsync<IResult>(http.Request.Cookies[PlatformWeb.Cookie], community, RegisterPermission.ReadBilling,
-                async _ => Results.Ok(await store.OneOffHistoryAsync(community, token)), Results.StatusCode(403), token));
+            CommunityBillingWeb.ReadCurrentAsync(access, http, community,
+                async () => Results.Ok(await store.OneOffHistoryAsync(community, token)), token));
         routes.MapPost("/preview", (Guid community, OneOffInput input, HttpContext http, CancellationToken token) =>
         {
             if (Normalize(input) is not { } normalized) return Task.FromResult<IResult>(Invalid());

@@ -43,7 +43,7 @@ public class RegisterImportPreviewTests
         var preview = RegisterImportPreview.Create(
             [new(2, "1", "S-1", "First name", "A-2"),
              new(3, "2", "S-1", "Second name", "A-2")],
-            [new(Guid.Empty, Guid.Empty, Guid.Empty, "Existing", "1", "A-1")]);
+            [new(Guid.NewGuid(), null, Guid.NewGuid(), null, "1", "A-1", Guid.NewGuid())]);
 
         Assert.False(preview.CanProceed);
         Assert.Equal("conflict", preview.Candidates[0].PlotAction);
@@ -55,6 +55,17 @@ public class RegisterImportPreviewTests
             Assert.Equal("blocked", row.AccountLinkAction);
         });
         Assert.False(RegisterImportPreview.Create([], []).CanProceed);
+    }
+
+    [Fact]
+    public void Preview_Detects_Account_Number_Occupied_Without_An_Owner()
+    {
+        var preview = RegisterImportPreview.Create(
+            [new(2, "2", "S-1", "Known owner", "A-1")],
+            [new(Guid.NewGuid(), null, Guid.NewGuid(), null, "1", "A-1", Guid.NewGuid())]);
+
+        Assert.False(preview.CanProceed);
+        Assert.Contains("account-number-already-in-register", Assert.Single(preview.Candidates).Issues);
     }
 
     [Fact]

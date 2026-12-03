@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const readline = require('node:readline');
 
 (async () => {
-  const origin = 'https://127.0.0.1:5543';
+  const origin = process.env.STAND_PROBE_ORIGIN || 'https://127.0.0.1:5543';
+  assert.match(origin, /^https:\/\/127\.0\.0\.1:\d{1,5}$/);
   const community = process.env.STAND_COMMUNITY;
   const checkReplacement = process.env.STAND_ELECTRICITY_FOREST_REPLACEMENT === 'true';
   assert.match(community, /^[0-9a-f-]{36}$/);

@@ -153,7 +153,7 @@ class Docker:
                 time.sleep(1)
         raise RuntimeError("Stand PostgreSQL did not become ready")
 
-    def build(self, tag, *, manifest_path=None, isolated=False):
+    def build(self, tag, *, manifest_path=None, isolated=False, campaign_id=None):
         expected = None
         additions = []
         if manifest_path is not None:
@@ -178,6 +178,8 @@ class Docker:
                 query = {"dockerfile": DOCKERFILE, "t": tag, "version": "1", "rm": "true"}
                 if isolated:
                     query["forcerm"] = "true"
+                if campaign_id is not None:
+                    query["buildargs"] = json.dumps({"STAND_CAMPAIGN_ID": campaign_id})
                 connection.request("POST", "/build?" + urlencode(query), archive, {
                     "Content-Type": "application/x-tar", "Content-Length": str(size),
                 })
@@ -196,7 +198,7 @@ class Docker:
     def put_cert(self, name, path):
         with io.BytesIO() as archive:
             with tarfile.open(fileobj=archive, mode="w") as tar:
-                payload = path.read_bytes()
+                payload = path if isinstance(path, bytes) else path.read_bytes()
                 entry = tarfile.TarInfo("https.pfx")
                 entry.size = len(payload)
                 entry.mode = 0o440
@@ -266,10 +268,10 @@ def migrate(docker, postgres, database, module):
         print(f"Applied {module}/{migration.name}", flush=True)
 
 
-def web_connection(config, *, migrator=False, database=PLATFORM):
+def web_connection(config, *, migrator=False, database=PLATFORM, host=None):
     role = MIGRATOR if migrator else WEB_ROLE
     password = config["postgres_password" if migrator else "web_password"]
-    return f"Host={PREFIX}-postgres;Database={database};Username={role};Password={password};Timeout=5"
+    return f"Host={host or PREFIX + '-postgres'};Database={database};Username={role};Password={password};Timeout=5"
 
 
 def migrate_stand(docker):
@@ -293,11 +295,7 @@ def start_database(docker, config):
     print(f"{postgres}: ready", flush=True)
 
 
-def up(docker, config, config_dir):
-    postgres, database = docker.container("postgres")
-    if not database or not database["State"]["Running"]:
-        raise RuntimeError("Start the database and run migrate before up")
-    state = docker.ensure_volume("web-state")
+def configure_web_role(docker, postgres, config):
     psql(docker, postgres, PLATFORM, f"""
         DO $$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{WEB_ROLE}') THEN
@@ -384,6 +382,14 @@ def up(docker, config, config_dir):
         GRANT SELECT ON community_billing.bank_account TO {WEB_ROLE};
         GRANT SELECT, INSERT ON community_billing.bank_transaction, community_billing.bank_payment TO {WEB_ROLE};
     """)
+
+
+def up(docker, config, config_dir):
+    postgres, database = docker.container("postgres")
+    if not database or not database["State"]["Running"]:
+        raise RuntimeError("Start the database and run migrate before up")
+    state = docker.ensure_volume("web-state")
+    configure_web_role(docker, postgres, config)
     web = docker.ensure_container("web", image=config["image"], env=[
         "ASPNETCORE_ENVIRONMENT=Production", "ASPNETCORE_URLS=https://127.0.0.1:8443",
         "ASPNETCORE_Kestrel__Certificates__Default__Path=/run/stand/https.pfx",

@@ -62,6 +62,7 @@ class CampaignTests(unittest.TestCase):
         raise AssertionError((method, path))
 
     def test_only_exact_databases_use_verified_postgres_id(self):
+        self.assertLessEqual(len(self.campaign.name("postgres")), 63)
         self.inspect[self.campaign.inspect_path("postgres")]["Config"]["User"] = ""
         with patch.object(subject.stand, "psql") as sql:
             for db in (subject.stand.PLATFORM, subject.stand.REGISTER):

@@ -116,7 +116,10 @@ class Campaign:
         self.baseline = None
 
     def name(self, part):
-        return self.prefix if part == "network" else f"{self.prefix}-{part}"
+        if part == "network":
+            return self.prefix
+        # The full run ID must fit into a single DNS label for the database host.
+        return f"{self.prefix}-{'pg' if part == 'postgres' else part}"
 
     def labels(self, part):
         return {stand.LABEL: self.prefix, LABEL: f"{self.run_id}:{part}"}

@@ -1,45 +1,25 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
+import { catalogFor } from './locale';
+import { LocalePicker, useDocumentLocale, useLocale } from './locale-picker';
+import { platformCopy } from './platform-copy';
 
-const messages = {
-  uk: {
-    language: 'Мова', title: 'Створення спільноти', login: 'Обліковий запис', password: 'Пароль',
-    signIn: 'Увійти', signOut: 'Вийти', setup: 'Створити спільноту й призначити першого адміністратора',
-    name: 'Назва', administrator: 'Ідентифікатор адміністратора', request: 'Ідентифікатор запиту',
-    create: 'Створити й призначити', newRequest: 'Новий ідентифікатор запиту',
-    check: 'Перевірка призначення та журналу', community: 'Спільнота', operation: 'Операція',
-    assignment: 'Перевірити мій доступ', events: 'Показати журнал', revoke: 'Відкликати призначення',
-    recovery: 'Відновлення доступу', code: 'Одноразовий код', newPassword: 'Новий пароль', reset: 'Змінити пароль', requestCode: 'Запросити код', requestAccepted: 'Якщо доступний підтверджений канал, код буде надіслано.',
-    recoverySucceeded: 'Пароль змінено. Увійдіть із новим паролем.',
-    recoveryRejected: 'Не вдалося змінити пароль. Перевірте код і новий пароль.',
-    passwordTooShort: 'Новий пароль має містити щонайменше 15 символів.',
-    failed: 'Не вдалося виконати запит.',
-  },
-  ru: {
-    language: 'Язык', title: 'Создание сообщества', login: 'Учётная запись', password: 'Пароль',
-    signIn: 'Войти', signOut: 'Выйти', setup: 'Создать сообщество и назначить первого администратора',
-    name: 'Название', administrator: 'Идентификатор администратора', request: 'Идентификатор запроса',
-    create: 'Создать и назначить', newRequest: 'Новый идентификатор запроса',
-    check: 'Проверка назначения и журнала', community: 'Сообщество', operation: 'Операция',
-    assignment: 'Проверить мой доступ', events: 'Показать журнал', revoke: 'Отозвать назначение',
-    recovery: 'Восстановление доступа', code: 'Одноразовый код', newPassword: 'Новый пароль', reset: 'Сменить пароль', requestCode: 'Запросить код', requestAccepted: 'Если доступен подтверждённый канал, код будет отправлен.',
-    recoverySucceeded: 'Пароль изменён. Войдите с новым паролем.',
-    recoveryRejected: 'Не удалось сменить пароль. Проверьте код и новый пароль.',
-    passwordTooShort: 'Новый пароль должен содержать не менее 15 символов.',
-    failed: 'Не удалось выполнить запрос.',
-  },
-};
+type ResultMessage = 'requestAccepted' | 'recoverySucceeded' | 'recoveryRejected' |
+  'passwordTooShort' | 'loginRejected' | 'signedIn' | 'signedOut' | 'failed';
+type Result = { message?: ResultMessage; status?: number; details?: unknown };
 
 type Created = { reservation: { communityId: string; operationId: string } };
 
 function App() {
-  const [language, setLanguage] = useState<keyof typeof messages>('uk');
+  const { locale, chooseLocale } = useLocale();
+  const { lang, copy: t } = catalogFor(platformCopy, locale);
+  useDocumentLocale(lang, t.title);
+  const forms = useRef<HTMLFieldSetElement>(null);
   const [requestId, setRequestId] = useState<string>(() => crypto.randomUUID());
   const [community, setCommunity] = useState('');
   const [operation, setOperation] = useState('');
-  const [result, setResult] = useState('');
+  const [result, setResult] = useState<Result>();
   const [busy, setBusy] = useState(false);
-  const t = messages[language];
 
   async function call<T>(path: string, method = 'GET', body?: object): Promise<T | null> {
     setBusy(true);
@@ -54,23 +34,26 @@ function App() {
       const response = await fetch('/platform' + path, {
         method, headers, body: body === undefined ? undefined : JSON.stringify(body),
       });
-      const text = await response.text();
-      const data: unknown = text && response.headers.get('content-type')?.includes('application/json')
-        ? JSON.parse(text) : null;
-      if (path === "/recovery-request" && response.status === 202) {
-        setResult(t.requestAccepted);
+      const status = response.status;
+      if (path === '/recovery-request' && status === 202) {
+        setResult({ message: 'requestAccepted' });
         return null;
       }
-
-      if (path === "/recover" && (response.status === 204 || response.status === 400)) {
-        setResult(response.status === 204 ? t.recoverySucceeded : t.recoveryRejected);
+      if (path === '/recover' && (status === 204 || status === 400)) {
+        setResult({ message: status === 204 ? 'recoverySucceeded' : 'recoveryRejected' });
         return null;
       }
-
-      setResult(String(response.status) + (data === null ? '' : '\n' + JSON.stringify(data, null, 2)));
-      return response.ok ? data as T | null : null;
+      if (!response.ok) {
+        setResult({ status, message: path === '/login' && status === 401 ? 'loginRejected' : 'failed' });
+        return null;
+      }
+      const data: unknown = response.headers.get('content-type')?.includes('application/json')
+        ? await response.json() : undefined;
+      const message = path === '/login' ? 'signedIn' : path === '/logout' ? 'signedOut' : undefined;
+      setResult({ status, message, details: data });
+      return (data as T | undefined) ?? null;
     } catch {
-      setResult(t.failed);
+      setResult({ message: 'failed' });
       return null;
     } finally {
       setBusy(false);
@@ -92,7 +75,7 @@ function App() {
     const input = new FormData(form);
     const password = form.elements.namedItem('newPassword') as HTMLInputElement;
     if (password.value.length < 15) {
-      setResult(t.passwordTooShort);
+      setResult({ message: 'passwordTooShort' });
       password.focus();
       return;
     }
@@ -119,13 +102,9 @@ function App() {
   const communityPath = '/communities/' + encodeURIComponent(community.trim());
 
   return <>
-    <label>{t.language} <select value={language} onChange={event => {
-      const next = event.target.value === 'ru' ? 'ru' : 'uk';
-      document.documentElement.lang = next;
-      setLanguage(next);
-    }}><option value="uk">Українська</option><option value="ru">Русский</option></select></label>
+    <LocalePicker label={t.language} locale={locale} onChange={chooseLocale} />
     <h1>{t.title}</h1>
-    <fieldset disabled={busy}>
+    <fieldset ref={forms} disabled={busy}>
       <form id="login" onSubmit={signIn}>
         <label>{t.login} <input id="account-login" name="login" required maxLength={128} autoComplete="username" /></label>
         <label>{t.password} <input id="code" name="password" type="password" required maxLength={256} autoComplete="current-password" /></label>
@@ -148,7 +127,12 @@ function App() {
           <button>{t.reset}</button>
         </fieldset>
       </form>
-      <button id="logout" type="button" onClick={() => void call('/logout', 'POST')}>{t.signOut}</button>
+      <button id="logout" type="button" onClick={() => {
+        forms.current?.querySelectorAll<HTMLInputElement>('input[type="password"]').forEach(input => {
+          input.value = '';
+        });
+        void call('/logout', 'POST');
+      }}>{t.signOut}</button>
       <form id="create" onSubmit={create}>
         <fieldset>
           <legend>{t.setup}</legend>
@@ -168,7 +152,12 @@ function App() {
         <button id="revoke" type="button" onClick={() => void call(communityPath + '/operations/' + encodeURIComponent(operation.trim()) + '/revoke', 'POST')}>{t.revoke}</button>
       </fieldset>
     </fieldset>
-    <output id="result" aria-live="polite">{result}</output>
+    <output id="result" aria-live="polite">
+      {result?.status}
+      {result?.message && <>{result.status && ' '}{t[result.message] ?? t.failed}</>}
+      {result?.details !== undefined && result.details !== null &&
+        <>{'\n'}{JSON.stringify(result.details, null, 2)}</>}
+    </output>
   </>;
 }
 

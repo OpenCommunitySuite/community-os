@@ -1,19 +1,23 @@
+[CmdletBinding(DefaultParameterSetName='Files')]
 param(
-    [Parameter(Mandatory)][string]$Directory,
+    [Parameter(Mandatory, ParameterSetName='Files')][string]$Directory,
+    [Parameter(Mandatory, ParameterSetName='Memory')][switch]$InMemory,
     [Parameter(Mandatory)][ValidatePattern('^communityos-test-stand:[a-zA-Z0-9_.-]+$')][string]$Image
 )
 $ErrorActionPreference = 'Stop'
-$checkout = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
-$destination = [IO.Path]::GetFullPath($Directory)
-if ($destination -eq $checkout -or $destination.StartsWith($checkout + [IO.Path]::DirectorySeparatorChar,
-        [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'Keep secrets outside the repository.'
-}
-if (!(Test-Path -LiteralPath $destination -PathType Container)) {
-    throw 'Create the private configuration directory before running init.'
-}
-if (Get-ChildItem -LiteralPath $destination -Force) {
-    throw 'Use an empty private directory.'
+if (!$InMemory) {
+    $checkout = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+    $destination = [IO.Path]::GetFullPath($Directory)
+    if ($destination -eq $checkout -or $destination.StartsWith($checkout + [IO.Path]::DirectorySeparatorChar,
+            [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Keep secrets outside the repository.'
+    }
+    if (!(Test-Path -LiteralPath $destination -PathType Container)) {
+        throw 'Create the private configuration directory before running init.'
+    }
+    if (Get-ChildItem -LiteralPath $destination -Force) {
+        throw 'Use an empty private directory.'
+    }
 }
 
 function New-StandSecret {
@@ -39,6 +43,16 @@ try {
     $request.CertificateExtensions.Add($names.Build())
     $cert = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-5), [DateTimeOffset]::UtcNow.AddDays(30))
     try {
+        if ($InMemory) {
+            $payload = [ordered]@{
+                config = $config
+                pfx = [Convert]::ToBase64String(
+                    $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $config.pfx_password))
+                pem = $cert.ExportCertificatePem()
+            }
+            $payload | ConvertTo-Json -Compress
+            return
+        }
         [IO.File]::WriteAllBytes((Join-Path $destination 'https.pfx'),
             $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $config.pfx_password))
         [IO.File]::WriteAllText((Join-Path $destination 'https.pem'), $cert.ExportCertificatePem())

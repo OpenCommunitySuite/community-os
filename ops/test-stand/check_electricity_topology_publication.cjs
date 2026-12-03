@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const readline = require('node:readline');
 
 (async () => {
-  const origin = 'https://127.0.0.1:5543';
+  const origin = process.env.STAND_PROBE_ORIGIN || 'https://127.0.0.1:5543';
+  assert.match(origin, /^https:\/\/127\.0\.0\.1:\d{1,5}$/);
   const community = process.env.STAND_COMMUNITY;
   const checkReplacement = process.env.STAND_ELECTRICITY_FOREST_REPLACEMENT === 'true';
   assert.match(community, /^[0-9a-f-]{36}$/);
@@ -36,7 +37,7 @@ const readline = require('node:readline');
     if (checkReplacement) assert.equal(selected.canReplaceElectricity, true);
     const plotsReply = page.waitForResponse(response => response.url().endsWith(`/electricity/${community}/plots`));
     const commonReply = page.waitForResponse(response => response.url().endsWith(`/electricity/${community}/common-points`));
-    await page.locator('select').first().selectOption(community);
+    await page.getByRole('combobox', { name: 'Громада', exact: true }).selectOption(community);
     const plots = await (await plotsReply).json();
     const common = await (await commonReply).json();
     const tree = page.locator('details').filter({ has: page.locator(':scope > summary', { hasText: /^Дерева точок обліку$/ }) });
@@ -183,7 +184,7 @@ const readline = require('node:readline');
     const permissions = (await (await refreshed).json()).find(item => item.id === community);
     assert.equal(permissions.canPublishElectricityTopology, false);
     if (checkReplacement) assert.equal(permissions.canReplaceElectricity, true);
-    await page.locator('select').first().selectOption(community);
+    await page.getByRole('combobox', { name: 'Громада', exact: true }).selectOption(community);
     await page.getByText('Дерева точок обліку', { exact: true }).click();
     assert.equal(await page.getByText('Нова редакція дерев', { exact: true }).count(), 0);
     await show(deniedDate, latest.startsOn);

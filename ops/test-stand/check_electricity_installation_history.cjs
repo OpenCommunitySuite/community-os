@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const readline = require('node:readline');
 
 (async () => {
-  const origin = 'https://127.0.0.1:5543';
+  const origin = process.env.STAND_PROBE_ORIGIN || 'https://127.0.0.1:5543';
+  assert.match(origin, /^https:\/\/127\.0\.0\.1:\d{1,5}$/);
   const community = process.env.STAND_COMMUNITY;
   assert.match(community, /^[0-9a-f-]{36}$/);
   const base = `/community/electricity/${community}`;
@@ -80,7 +81,7 @@ const readline = require('node:readline');
     const selected = (await (await communitiesReply).json()).find(item => item.id === community);
     assert.ok(selected.canSetupElectricity && selected.canReplaceElectricity);
     const plotsReply = reply(base + '/plots');
-    await page.locator('select').first().selectOption(community);
+    await page.getByRole('combobox', { name: 'Громада', exact: true }).selectOption(community);
     const plot = (await (await plotsReply).json()).find(item => item.number === 'Plot 0');
     assert.equal(plot.installation, null);
     const setupPath = `${base}/plots/${plot.id}/installation`;
@@ -154,7 +155,7 @@ const readline = require('node:readline');
     const permissions = (await (await refreshed).json()).find(item => item.id === community);
     assert.equal(permissions.canReplaceElectricity, false);
     assert.equal(permissions.canSetupElectricity, true);
-    await page.locator('select').first().selectOption(community);
+    await page.getByRole('combobox', { name: 'Громада', exact: true }).selectOption(community);
     await plotPicker.selectOption(plot.id);
     await assertPanel(current);
     await historyPicker.selectOption(previous.id);

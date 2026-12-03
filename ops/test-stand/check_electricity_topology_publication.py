@@ -104,6 +104,16 @@ def wait_for_water_writes(sql, database, holder, expected):
     raise RuntimeError('Expected writes did not wait on synthetic water installation')
 
 
+@contextmanager
+def legacy_relay(docker):
+    with stand.PrivateRelay(5543, docker) as relay:
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        try:
+            yield 'https://127.0.0.1:5543'
+        finally:
+            relay.shutdown()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', required=True)
@@ -116,6 +126,10 @@ def main():
                                                'water-partial-payment', 'water-posting-race',
                                                'water-stale-posting', 'water-billing-isolation'), default='topology')
     args = parser.parse_args()
+    run_scenario(args)
+
+
+def run_scenario(args, *, campaign=None):
     dual_import = args.scenario == 'csv-import-dual'
     dual = args.scenario == 'dual-readings' or dual_import
     forest_replacement = args.scenario == 'forest-replacement'
@@ -199,35 +213,41 @@ def main():
     if water_verification:
         grant_column = 'water_verification_basis'
         basis = 'Synthetic water verification acceptance'
-    if not re.fullmatch(r'communityos-test-stand:[a-zA-Z0-9_.-]+', args.image):
-        parser.error('Use a synthetic stand image')
-    if not args.template_container.startswith('communityos-test-stand-') or not re.fullmatch(r'[a-zA-Z0-9_-]+', args.login):
-        parser.error('Use a synthetic template and login')
-    if args.screenshot.resolve().is_relative_to(stand.ROOT):
-        parser.error('Keep screenshots outside the repository')
-    docker = stand.Docker(23750)
-    image = args.image
-    if args.expected_image_id:
-        if not re.fullmatch(r'sha256:[0-9a-f]{64}', args.expected_image_id):
-            parser.error('Expected a local Docker image ID')
-        image = stand_image(docker, args.image)['Id']
-        if image != args.expected_image_id:
-            raise RuntimeError('Synthetic stand tag changed after the suite pinned the image')
-    template = docker.call('GET', f'/containers/{args.template_container}/json')
-    environment = template['Config']['Env']
-    if not (template['Config'].get('Labels', {}).get(stand.LABEL, '').startswith('communityos-test-stand')
-            and 'CommunityRegister__SyntheticStandEnabled=true' in environment):
-        raise RuntimeError('Template is not a labelled synthetic stand')
-    def database(key):
-        connection = next(value.split('=', 1)[1] for value in environment if value.startswith(key + '='))
-        name = re.search(r'(?:^|;)Database=([^;]+)', connection, re.IGNORECASE).group(1)
-        if not re.fullmatch(r'communityos_[a-zA-Z0-9_]+', name):
-            raise RuntimeError('Unexpected synthetic database')
-        return name
-    platform, register = database('Platform__Database'), database('CommunityRegister__Database')
-    postgres = 'communityos-test-stand-postgres'
-    def sql(db, command):
-        return stand.psql(docker, postgres, db, command, private=True)
+    if campaign is None:
+        if not re.fullmatch(r'communityos-test-stand:[a-zA-Z0-9_.-]+', args.image):
+            raise RuntimeError('Use a synthetic stand image')
+        if not args.template_container.startswith('communityos-test-stand-') or not re.fullmatch(r'[a-zA-Z0-9_-]+', args.login):
+            raise RuntimeError('Use a synthetic template and login')
+        if args.screenshot.resolve().is_relative_to(stand.ROOT):
+            raise RuntimeError('Keep screenshots outside the repository')
+        docker = stand.Docker(23750)
+        image = args.image
+        if args.expected_image_id:
+            if not re.fullmatch(r'sha256:[0-9a-f]{64}', args.expected_image_id):
+                raise RuntimeError('Expected a local Docker image ID')
+            image = stand_image(docker, args.image)['Id']
+            if image != args.expected_image_id:
+                raise RuntimeError('Synthetic stand tag changed after the suite pinned the image')
+        template = docker.call('GET', f'/containers/{args.template_container}/json')
+        environment = template['Config']['Env']
+        if not (template['Config'].get('Labels', {}).get(stand.LABEL, '').startswith('communityos-test-stand')
+                and 'CommunityRegister__SyntheticStandEnabled=true' in environment):
+            raise RuntimeError('Template is not a labelled synthetic stand')
+        def database(key):
+            connection = next(value.split('=', 1)[1] for value in environment if value.startswith(key + '='))
+            name = re.search(r'(?:^|;)Database=([^;]+)', connection, re.IGNORECASE).group(1)
+            if not re.fullmatch(r'communityos_[a-zA-Z0-9_]+', name):
+                raise RuntimeError('Unexpected synthetic database')
+            return name
+        platform, register = database('Platform__Database'), database('CommunityRegister__Database')
+        postgres = 'communityos-test-stand-postgres'
+        def sql(db, command):
+            return stand.psql(docker, postgres, db, command, private=True)
+    else:
+        args.screenshot, postgres = campaign.scenario(args.scenario)
+        docker = campaign.docker
+        platform, register = stand.PLATFORM, stand.REGISTER
+        sql = campaign.sql
     account = sql(platform, f"SELECT id FROM platform_provisioning.platform_account WHERE login='{args.login}' AND disabled_at IS NULL;")
     account = str(uuid.UUID(account))
     community, subject = str(uuid.uuid4()), str(uuid.uuid4())
@@ -341,13 +361,14 @@ def main():
     name = prefix + '-web'
     secret = secrets.token_bytes(32)
     digest = hashlib.sha256(secret).hexdigest()
-    docker.call('POST', '/containers/create?name=' + name, {
-        'Image': image, 'Env': environment, 'Labels': {stand.LABEL: prefix},
-        'HostConfig': {
-            'NetworkMode': template['HostConfig']['NetworkMode'],
-            'LogConfig': {'Type': 'json-file', 'Config': {'max-size': '10m', 'max-file': '3'}},
-        },
-    })
+    if campaign is None:
+        docker.call('POST', '/containers/create?name=' + name, {
+            'Image': image, 'Env': environment, 'Labels': {stand.LABEL: prefix},
+            'HostConfig': {
+                'NetworkMode': template['HostConfig']['NetworkMode'],
+                'LogConfig': {'Type': 'json-file', 'Config': {'max-size': '10m', 'max-file': '3'}},
+            },
+        })
     try:
         if water_billing:
             sql(platform, f"UPDATE platform_provisioning.register_operator SET can_read_billing=true WHERE community_id='{community}' AND account_id='{account}';")
@@ -377,198 +398,206 @@ def main():
             sql(platform, f"UPDATE platform_provisioning.register_operator SET water_recognition_basis='{basis}' WHERE community_id='{community}' AND account_id='{account}';")
         if verification_history or import_history or water_race_order or water_root_balance:
             sql(platform, f"UPDATE platform_provisioning.register_operator SET water_replacement_basis='{basis}' WHERE community_id='{community}' AND account_id='{account}';")
-        archive = docker.call('GET', f'/containers/{args.template_container}/archive?path=/run/stand/https.pfx')
-        docker.call('PUT', f'/containers/{name}/archive?path=/run/stand', archive, headers={'Content-Type': 'application/x-tar'})
-        docker.call('POST', f'/containers/{name}/start')
+        if campaign is None:
+            archive = docker.call('GET', f'/containers/{args.template_container}/archive?path=/run/stand/https.pfx')
+            docker.call('PUT', f'/containers/{name}/archive?path=/run/stand', archive, headers={'Content-Type': 'application/x-tar'})
+            docker.call('POST', f'/containers/{name}/start')
+            stand.PREFIX = prefix
+            relay = legacy_relay(docker)
+            browser_env = os.environ
+        else:
+            campaign.web(args.scenario)
+            relay = campaign.relay(args.scenario)
+            browser_env = {key: os.environ[key] for key in ('SystemRoot', 'WINDIR', 'ComSpec',
+                           'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)',
+                           'PATH', 'NODE_PATH') if key in os.environ}
+            browser_env.update(TMP=str(campaign.directory), TEMP=str(campaign.directory))
         sql(platform, f"INSERT INTO platform_provisioning.platform_session VALUES (decode('{digest}','hex'),'{account}',now()+interval '10 min',null);")
-        stand.PREFIX = prefix
-        with stand.PrivateRelay(5543, docker) as relay:
-            threading.Thread(target=relay.serve_forever, daemon=True).start()
+        with relay as origin:
+            if campaign is not None:
+                browser_env['STAND_PROBE_ORIGIN'] = origin
+            script = Path(__file__).with_name('check_electricity_manual_readings.cjs') if manual else Path(__file__).with_suffix('.cjs')
+            if dual and not dual_import:
+                script = Path(__file__).with_name('check_electricity_dual_readings.cjs')
+            if replacement:
+                script = Path(__file__).with_name('check_electricity_replacement.cjs')
+            if installation_history:
+                script = Path(__file__).with_name('check_electricity_installation_history.cjs')
+            if common_electricity:
+                script = Path(__file__).with_name('check_common_electricity.cjs')
+            if csv_import:
+                script = Path(__file__).with_name('check_electricity_csv_import.cjs')
+            if water:
+                script = Path(__file__).with_name('check_water_readings.cjs')
+            if water_charge_preview:
+                script = Path(__file__).with_name('check_water_charge_preview.cjs')
+            if water_period_posting:
+                script = Path(__file__).with_name('check_water_period_posting.cjs')
+            if water_replacement:
+                script = Path(__file__).with_name('check_water_replacement.cjs')
+            if water_registration:
+                script = Path(__file__).with_name('check_water_registration.cjs')
+            if water_import:
+                script = Path(__file__).with_name('check_water_csv_import.cjs')
+            if water_topology:
+                script = Path(__file__).with_name('check_water_topology_publication.cjs')
+            if water_balance:
+                script = Path(__file__).with_name('check_water_balance_acceptance.cjs')
+            if water_root_balance:
+                script = Path(__file__).with_name('check_water_root_replacement_balance.cjs')
+            if water_verification:
+                script = Path(__file__).with_name('check_water_verification_acceptance.cjs')
+            child = subprocess.Popen([args.node, str(script)],
+                env=dict(browser_env, STAND_PROBE_COOKIE=secret.hex(), STAND_COMMUNITY=community,
+                         STAND_HELP_SCREENSHOT=str(args.screenshot), STAND_VERIFICATION_HISTORY=str(verification_history).lower(),
+                         STAND_VERIFICATION_TYPES=str(verification_types).lower(),
+                         STAND_IMPORT_HISTORY=str(import_history).lower(),
+                         STAND_ELECTRICITY_IMPORT_HISTORY=str(electricity_import_history).lower(),
+                         STAND_ELECTRICITY_FOREST_REPLACEMENT=str(forest_replacement).lower(),
+                         STAND_WATER_STREET_BALANCE=str(water_street_balance).lower(),
+                         STAND_WATER_PREVIEW_TARIFF=preview_tariff,
+                         STAND_WATER_PARTIAL_PAYMENT=str(water_partial_payment).lower(),
+                         STAND_WATER_POSTING_RACE=str(water_posting_race).lower(),
+                         STAND_WATER_STALE_POSTING=str(water_stale_posting).lower(),
+                         STAND_WATER_BILLING_PEER=peer,
+                         STAND_ELECTRICITY_IMPORT_DUAL=str(dual_import).lower(),
+                         STAND_CSV_IMPORT_REVOCATION=str(csv_revocation).lower(),
+                         STAND_WATER_IMPORT_RACE=water_race_order or ''),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8')
+            messages = queue.Queue()
+            def output():
+                for line in child.stdout:
+                    messages.put(line.strip())
+                messages.put(None)
+            threading.Thread(target=output, daemon=True).start()
+            revoked = False
+            raced = False
+            tariff_changed = False
+            stale_admission = None
+            peer_post_revoked = False
+            peer_read_revoked = False
             try:
-                script = Path(__file__).with_name('check_electricity_manual_readings.cjs') if manual else Path(__file__).with_suffix('.cjs')
-                if dual and not dual_import:
-                    script = Path(__file__).with_name('check_electricity_dual_readings.cjs')
-                if replacement:
-                    script = Path(__file__).with_name('check_electricity_replacement.cjs')
-                if installation_history:
-                    script = Path(__file__).with_name('check_electricity_installation_history.cjs')
-                if common_electricity:
-                    script = Path(__file__).with_name('check_common_electricity.cjs')
-                if csv_import:
-                    script = Path(__file__).with_name('check_electricity_csv_import.cjs')
-                if water:
-                    script = Path(__file__).with_name('check_water_readings.cjs')
-                if water_charge_preview:
-                    script = Path(__file__).with_name('check_water_charge_preview.cjs')
-                if water_period_posting:
-                    script = Path(__file__).with_name('check_water_period_posting.cjs')
-                if water_replacement:
-                    script = Path(__file__).with_name('check_water_replacement.cjs')
-                if water_registration:
-                    script = Path(__file__).with_name('check_water_registration.cjs')
-                if water_import:
-                    script = Path(__file__).with_name('check_water_csv_import.cjs')
-                if water_topology:
-                    script = Path(__file__).with_name('check_water_topology_publication.cjs')
-                if water_balance:
-                    script = Path(__file__).with_name('check_water_balance_acceptance.cjs')
-                if water_root_balance:
-                    script = Path(__file__).with_name('check_water_root_replacement_balance.cjs')
-                if water_verification:
-                    script = Path(__file__).with_name('check_water_verification_acceptance.cjs')
-                child = subprocess.Popen([args.node, str(script)],
-                    env=dict(os.environ, STAND_PROBE_COOKIE=secret.hex(), STAND_COMMUNITY=community,
-                             STAND_HELP_SCREENSHOT=str(args.screenshot), STAND_VERIFICATION_HISTORY=str(verification_history).lower(),
-                             STAND_VERIFICATION_TYPES=str(verification_types).lower(),
-                             STAND_IMPORT_HISTORY=str(import_history).lower(),
-                             STAND_ELECTRICITY_IMPORT_HISTORY=str(electricity_import_history).lower(),
-                             STAND_ELECTRICITY_FOREST_REPLACEMENT=str(forest_replacement).lower(),
-                             STAND_WATER_STREET_BALANCE=str(water_street_balance).lower(),
-                             STAND_WATER_PREVIEW_TARIFF=preview_tariff,
-                             STAND_WATER_PARTIAL_PAYMENT=str(water_partial_payment).lower(),
-                             STAND_WATER_POSTING_RACE=str(water_posting_race).lower(),
-                             STAND_WATER_STALE_POSTING=str(water_stale_posting).lower(),
-                             STAND_WATER_BILLING_PEER=peer,
-                             STAND_ELECTRICITY_IMPORT_DUAL=str(dual_import).lower(),
-                             STAND_CSV_IMPORT_REVOCATION=str(csv_revocation).lower(),
-                             STAND_WATER_IMPORT_RACE=water_race_order or ''),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8')
-                messages = queue.Queue()
-                def output():
-                    for line in child.stdout:
-                        messages.put(line.strip())
-                    messages.put(None)
-                threading.Thread(target=output, daemon=True).start()
-                revoked = False
-                raced = False
-                tariff_changed = False
-                stale_admission = None
-                peer_post_revoked = False
-                peer_read_revoked = False
-                try:
-                    while True:
-                        message = messages.get(timeout=90)
-                        if message is None:
-                            break
-                        if message == 'LOCK_RACE' and water_race_order and not raced:
-                            with hold_installation(docker, postgres, register, community, first_installation, reading_schema) as holder:
-                                child.stdin.write('LOCKED\n')
-                                child.stdin.flush()
-                                wait_for_water_writes(sql, register, holder, [water_race_order])
-                                child.stdin.write('START_SECOND\n')
-                                child.stdin.flush()
-                                wait_for_water_writes(sql, register, holder, ['recognize', 'replace'])
-                                admissions = sql(platform, f"""SELECT action FROM platform_provisioning.water_admission
-                                    WHERE community_id='{community}' AND target_id='{first_installation}'
-                                    AND effective_on='2026-01-04' ORDER BY action;""").splitlines()
-                                if admissions != ['recognize', 'replace']:
-                                    raise RuntimeError('Both queued writes must have distinct Platform admissions')
-                            raced = True
-                            child.stdin.write('RELEASED\n')
+                while True:
+                    message = messages.get(timeout=90)
+                    if message is None:
+                        break
+                    if message == 'LOCK_RACE' and water_race_order and not raced:
+                        with hold_installation(docker, postgres, register, community, first_installation, reading_schema) as holder:
+                            child.stdin.write('LOCKED\n')
                             child.stdin.flush()
-                        elif message == 'LOCK_BILLING_RACE' and water_posting_race and not raced:
-                            from water_charge_fixture import reserve_period, wait_for_postings, verify_posting_admissions
-                            with hold_synthetic_lock(docker, postgres, register, reserve_period(community, account, subject)) as holder:
-                                child.stdin.write('LOCKED\n')
-                                child.stdin.flush()
-                                wait_for_postings(lambda command: sql(register, command), holder, 1)
-                                child.stdin.write('START_SECOND\n')
-                                child.stdin.flush()
-                                wait_for_postings(lambda command: sql(register, command), holder, 2)
-                                verify_posting_admissions(lambda command: sql(platform, command), community, account, subject, basis)
-                            raced = True
-                            child.stdin.write('RELEASED\n')
+                            wait_for_water_writes(sql, register, holder, [water_race_order])
+                            child.stdin.write('START_SECOND\n')
                             child.stdin.flush()
-                        elif message == 'CHANGE_BILLING_TARIFF' and water_stale_posting and not tariff_changed:
-                            changed = sql(register, f"""UPDATE community_billing.water_tariff SET rate_uah=24
-                                WHERE community_id='{community}' AND id='{period_tariff}' AND rate_uah=20 RETURNING id;""")
-                            if changed != period_tariff:
-                                raise RuntimeError('The selected synthetic water tariff was not updated')
-                            tariff_changed = True
-                            child.stdin.write('TARIFF_CHANGED\n')
+                            wait_for_water_writes(sql, register, holder, ['recognize', 'replace'])
+                            admissions = sql(platform, f"""SELECT action FROM platform_provisioning.water_admission
+                                WHERE community_id='{community}' AND target_id='{first_installation}'
+                                AND effective_on='2026-01-04' ORDER BY action;""").splitlines()
+                            if admissions != ['recognize', 'replace']:
+                                raise RuntimeError('Both queued writes must have distinct Platform admissions')
+                        raced = True
+                        child.stdin.write('RELEASED\n')
+                        child.stdin.flush()
+                    elif message == 'LOCK_BILLING_RACE' and water_posting_race and not raced:
+                        from water_charge_fixture import reserve_period, wait_for_postings, verify_posting_admissions
+                        with hold_synthetic_lock(docker, postgres, register, reserve_period(community, account, subject)) as holder:
+                            child.stdin.write('LOCKED\n')
                             child.stdin.flush()
-                        elif message == 'CHECK_STALE_BILLING' and water_stale_posting and tariff_changed and stale_admission is None:
-                            from water_charge_fixture import verify_rejected_posting
-                            stale_admission = verify_rejected_posting(lambda command: sql(register, command),
-                                                                       lambda command: sql(platform, command),
-                                                                       community, account, subject, basis)
-                            child.stdin.write('STALE_CHECKED\n')
+                            wait_for_postings(lambda command: sql(register, command), holder, 1)
+                            child.stdin.write('START_SECOND\n')
                             child.stdin.flush()
-                        elif message == 'REVOKE_PEER_POST' and water_billing_isolation and not peer_post_revoked:
-                            changed = sql(platform, f"""UPDATE platform_provisioning.register_operator
-                                SET billing_post_basis=NULL WHERE community_id='{peer}' AND account_id='{account}'
-                                AND billing_post_basis IS NOT NULL RETURNING community_id;""")
-                            if changed != peer:
-                                raise RuntimeError('Synthetic peer posting grant was not revoked')
-                            peer_post_revoked = True
-                            child.stdin.write('PEER_POST_REVOKED\n')
+                            wait_for_postings(lambda command: sql(register, command), holder, 2)
+                            verify_posting_admissions(lambda command: sql(platform, command), community, account, subject, basis)
+                        raced = True
+                        child.stdin.write('RELEASED\n')
+                        child.stdin.flush()
+                    elif message == 'CHANGE_BILLING_TARIFF' and water_stale_posting and not tariff_changed:
+                        changed = sql(register, f"""UPDATE community_billing.water_tariff SET rate_uah=24
+                            WHERE community_id='{community}' AND id='{period_tariff}' AND rate_uah=20 RETURNING id;""")
+                        if changed != period_tariff:
+                            raise RuntimeError('The selected synthetic water tariff was not updated')
+                        tariff_changed = True
+                        child.stdin.write('TARIFF_CHANGED\n')
+                        child.stdin.flush()
+                    elif message == 'CHECK_STALE_BILLING' and water_stale_posting and tariff_changed and stale_admission is None:
+                        from water_charge_fixture import verify_rejected_posting
+                        stale_admission = verify_rejected_posting(lambda command: sql(register, command),
+                                                                   lambda command: sql(platform, command),
+                                                                   community, account, subject, basis)
+                        child.stdin.write('STALE_CHECKED\n')
+                        child.stdin.flush()
+                    elif message == 'REVOKE_PEER_POST' and water_billing_isolation and not peer_post_revoked:
+                        changed = sql(platform, f"""UPDATE platform_provisioning.register_operator
+                            SET billing_post_basis=NULL WHERE community_id='{peer}' AND account_id='{account}'
+                            AND billing_post_basis IS NOT NULL RETURNING community_id;""")
+                        if changed != peer:
+                            raise RuntimeError('Synthetic peer posting grant was not revoked')
+                        peer_post_revoked = True
+                        child.stdin.write('PEER_POST_REVOKED\n')
+                        child.stdin.flush()
+                    elif message == 'REVOKE_PEER_READ' and water_billing_isolation and peer_post_revoked and not peer_read_revoked:
+                        changed = sql(platform, f"""UPDATE platform_provisioning.register_operator
+                            SET can_read_billing=false WHERE community_id='{peer}' AND account_id='{account}'
+                            AND can_read_billing RETURNING community_id;""")
+                        if changed != peer:
+                            raise RuntimeError('Synthetic peer billing read grant was not revoked')
+                        peer_read_revoked = True
+                        child.stdin.write('PEER_READ_REVOKED\n')
+                        child.stdin.flush()
+                    elif message == 'REVOKE_DURING_APPLY' and csv_revocation and not revoked:
+                        with hold_installation(docker, postgres, register, community, first_installation, reading_schema):
+                            child.stdin.write('LOCKED\n')
                             child.stdin.flush()
-                        elif message == 'REVOKE_PEER_READ' and water_billing_isolation and peer_post_revoked and not peer_read_revoked:
-                            changed = sql(platform, f"""UPDATE platform_provisioning.register_operator
-                                SET can_read_billing=false WHERE community_id='{peer}' AND account_id='{account}'
-                                AND can_read_billing RETURNING community_id;""")
-                            if changed != peer:
-                                raise RuntimeError('Synthetic peer billing read grant was not revoked')
-                            peer_read_revoked = True
-                            child.stdin.write('PEER_READ_REVOKED\n')
-                            child.stdin.flush()
-                        elif message == 'REVOKE_DURING_APPLY' and csv_revocation and not revoked:
-                            with hold_installation(docker, postgres, register, community, first_installation, reading_schema):
-                                child.stdin.write('LOCKED\n')
-                                child.stdin.flush()
-                                admission_table = 'water_admission' if water else 'electricity_admission'
-                                admission_fields = 'target_id,effective_on' if water else 'target_id,effective_on,channel'
-                                expected = f'{first_installation}|2026-01-01' + ('' if water else '|total')
-                                deadline = time.monotonic() + 10
-                                while True:
-                                    admission = sql(platform, f"""SELECT {admission_fields}
-                                        FROM platform_provisioning.{admission_table}
-                                        WHERE community_id='{community}' AND action='recognize';""")
-                                    if admission:
-                                        if admission != expected:
-                                            raise RuntimeError('Unexpected Platform admission while Community is locked')
-                                        break
-                                    if time.monotonic() >= deadline:
-                                        raise RuntimeError('First Platform admission did not arrive while Community was locked')
-                                    time.sleep(0.1)
-                                if sql(register, f"SELECT count(*) FROM {reading_schema}.reading WHERE community_id='{community}';") != '0':
-                                    raise RuntimeError('Reading was already committed before revocation')
-                                revoked_account = sql(platform, f"""SET lock_timeout = '3s';
-                                    UPDATE platform_provisioning.register_operator SET {grant_column}=NULL
-                                    WHERE community_id='{community}' AND account_id='{account}' RETURNING account_id;""")
-                                if revoked_account != account:
-                                    raise RuntimeError('Synthetic grant was not revoked')
-                            revoked = True
-                            child.stdin.write('REVOKED\n')
-                            child.stdin.flush()
-                        elif message == 'REVOKE' and not (csv_revocation or water_race_order) and not revoked:
-                            assignment = f'{grant_column}=NULL'
-                            if water_charge_preview:
-                                assignment = 'can_read_billing=false'
-                            elif water_balance:
-                                assignment = 'can_read_water=false'
-                            elif water_partial_payment:
-                                assignment = 'payment_allocate_basis=NULL'
-                            sql(platform, f"UPDATE platform_provisioning.register_operator SET {assignment} WHERE community_id='{community}' AND account_id='{account}';")
-                            revoked = True
-                            child.stdin.write('REVOKED\n')
-                            child.stdin.flush()
-                        elif message.startswith('PASS:'):
-                            print(message)
-                        else:
-                            raise RuntimeError('Unexpected browser probe output')
-                    completed = stale_admission is not None if water_stale_posting else (
-                        raced if water_race_order or water_posting_race else revoked)
-                    if water_billing_isolation:
-                        completed = peer_read_revoked
-                    if child.wait(timeout=10) != 0 or not completed:
-                        raise RuntimeError('Browser acceptance failed')
-                finally:
-                    if child.poll() is None:
-                        child.kill()
-                        child.wait()
+                            admission_table = 'water_admission' if water else 'electricity_admission'
+                            admission_fields = 'target_id,effective_on' if water else 'target_id,effective_on,channel'
+                            expected = f'{first_installation}|2026-01-01' + ('' if water else '|total')
+                            deadline = time.monotonic() + 10
+                            while True:
+                                admission = sql(platform, f"""SELECT {admission_fields}
+                                    FROM platform_provisioning.{admission_table}
+                                    WHERE community_id='{community}' AND action='recognize';""")
+                                if admission:
+                                    if admission != expected:
+                                        raise RuntimeError('Unexpected Platform admission while Community is locked')
+                                    break
+                                if time.monotonic() >= deadline:
+                                    raise RuntimeError('First Platform admission did not arrive while Community was locked')
+                                time.sleep(0.1)
+                            if sql(register, f"SELECT count(*) FROM {reading_schema}.reading WHERE community_id='{community}';") != '0':
+                                raise RuntimeError('Reading was already committed before revocation')
+                            revoked_account = sql(platform, f"""SET lock_timeout = '3s';
+                                UPDATE platform_provisioning.register_operator SET {grant_column}=NULL
+                                WHERE community_id='{community}' AND account_id='{account}' RETURNING account_id;""")
+                            if revoked_account != account:
+                                raise RuntimeError('Synthetic grant was not revoked')
+                        revoked = True
+                        child.stdin.write('REVOKED\n')
+                        child.stdin.flush()
+                    elif message == 'REVOKE' and not (csv_revocation or water_race_order) and not revoked:
+                        assignment = f'{grant_column}=NULL'
+                        if water_charge_preview:
+                            assignment = 'can_read_billing=false'
+                        elif water_balance:
+                            assignment = 'can_read_water=false'
+                        elif water_partial_payment:
+                            assignment = 'payment_allocate_basis=NULL'
+                        sql(platform, f"UPDATE platform_provisioning.register_operator SET {assignment} WHERE community_id='{community}' AND account_id='{account}';")
+                        revoked = True
+                        child.stdin.write('REVOKED\n')
+                        child.stdin.flush()
+                    elif message.startswith('PASS:'):
+                        print(message)
+                    else:
+                        raise RuntimeError('Unexpected browser probe output')
+                completed = stale_admission is not None if water_stale_posting else (
+                    raced if water_race_order or water_posting_race else revoked)
+                if water_billing_isolation:
+                    completed = peer_read_revoked
+                if child.wait(timeout=10) != 0 or not completed:
+                    raise RuntimeError('Browser acceptance failed')
             finally:
-                relay.shutdown()
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
         if water_charge_preview:
             for table in ('posted_period', 'accrual', 'obligation'):
                 if sql(register, f"SELECT count(*) FROM community_billing.{table} WHERE community_id='{community}';") != '0':
@@ -889,10 +918,11 @@ def main():
                 communities = f"'{community}','{peer}'" if water_billing_isolation else f"'{community}'"
                 sql(platform, f"UPDATE platform_provisioning.register_operator SET {grant_column}=NULL{extra} WHERE community_id IN ({communities}) AND account_id='{account}';")
             finally:
-                try:
-                    docker.call('POST', f'/containers/{name}/stop?t=5')
-                finally:
-                    docker.call('DELETE', f'/containers/{name}?v=false')
+                if campaign is None:
+                    try:
+                        docker.call('POST', f'/containers/{name}/stop?t=5')
+                    finally:
+                        docker.call('DELETE', f'/containers/{name}?v=false')
 
 
 if __name__ == '__main__':

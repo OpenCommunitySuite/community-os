@@ -83,16 +83,18 @@ internal static class CommunityRegisterWeb
     {
         if (input.PlotNumber?.Trim() is not { Length: > 0 and <= 128 } plot ||
             input.AccountNumber?.Trim() is not { Length: > 0 and <= 128 } account ||
-            input.OwnerName?.Trim().Length > 256)
+            input.OwnerName?.Trim().Length > 256 || plot.Contains('\0') || account.Contains('\0') ||
+            input.OwnerName?.Contains('\0') == true)
         {
             return Results.BadRequest();
         }
 
         try
         {
-            var ownerId = await register.CreateAsync(community, input.OwnerId, input.OwnerName, plot, account, token,
-                new RegisterAddition(actor.AdmissionId, actor.AccountId, actor.SubjectId, actor.AdditionBasis!));
-            return Results.Ok(new { OwnerId = ownerId });
+            var entry = await register.CreateEntryAsync(community, input.OwnerId, input.OwnerName, plot, account, token,
+                new RegisterAddition(actor.AdmissionId, actor.AccountId, actor.SubjectId, actor.AdditionBasis!),
+                input.OwnerUnknown);
+            return Results.Ok(new { entry.OwnerId, entry.PlotId, entry.AccountId });
         }
         catch (ArgumentException)
         {
@@ -108,6 +110,7 @@ internal static class CommunityRegisterWeb
         }
     }
 
-    private sealed record RegisterInput(Guid? OwnerId, string? OwnerName, string? PlotNumber, string? AccountNumber);
+    private sealed record RegisterInput(Guid? OwnerId, string? OwnerName, string? PlotNumber, string? AccountNumber,
+        bool OwnerUnknown = false);
     private sealed record CorrectionInput(Guid Revision, Guid OwnerId, string? Reason);
 }

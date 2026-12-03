@@ -42,7 +42,7 @@ public sealed class RegisterImportPlan
             }
 
             yield return (row.Row, new RegisterEntry(CommunityId, owner, Guid.CreateVersion7(),
-                isNew ? row.OwnerName : string.Empty, row.PlotNumber, row.AccountNumber));
+                isNew ? row.OwnerName : null, row.PlotNumber, row.AccountNumber, Guid.CreateVersion7()));
         }
     }
 }

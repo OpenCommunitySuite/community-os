@@ -317,7 +317,9 @@ class Campaign:
         values = {s.split("=", 1)[0]: s for s in (image["Config"].get("Env") or []) + items}
         ident = self.container(part, image["Id"], volume, target, values.values())
         actual = self.owned(part)[1]["Config"]
-        if any(actual.get(key) != image["Config"].get(key) for key in ("Entrypoint", "Cmd", "User")):
+        expected = image["Config"]
+        if ((actual.get("User") or "") != (expected.get("User") or "")
+                or any(actual.get(key) != expected.get(key) for key in ("Entrypoint", "Cmd"))):
             raise RuntimeError(f"Unexpected campaign entry point or user: {part}")
         return ident
 

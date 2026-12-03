@@ -409,7 +409,8 @@ def run_scenario(args, *, campaign=None):
             campaign.web(args.scenario)
             relay = campaign.relay(args.scenario)
             browser_env = {key: os.environ[key] for key in ('SystemRoot', 'WINDIR', 'ComSpec',
-                           'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PATH', 'NODE_PATH') if key in os.environ}
+                           'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)',
+                           'PATH', 'NODE_PATH') if key in os.environ}
             browser_env.update(TMP=str(campaign.directory), TEMP=str(campaign.directory))
         sql(platform, f"INSERT INTO platform_provisioning.platform_session VALUES (decode('{digest}','hex'),'{account}',now()+interval '10 min',null);")
         with relay as origin:

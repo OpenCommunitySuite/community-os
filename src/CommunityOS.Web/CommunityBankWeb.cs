@@ -7,8 +7,8 @@ internal static class CommunityBankWeb
     {
         var routes = billing.MapGroup("/bank");
         routes.MapGet("/", (Guid community, HttpContext http, CancellationToken token) =>
-            access.WithAccessAsync<IResult>(http.Request.Cookies[PlatformWeb.Cookie], community, RegisterPermission.ReadBilling,
-                async _ => Results.Ok(await store.BankDeskAsync(community, token)), Results.StatusCode(403), token));
+            CommunityBillingWeb.ReadCurrentAsync(access, http, community,
+                async () => Results.Ok(await store.BankDeskAsync(community, token)), token));
         routes.MapPost("/{account:guid}/preview", (Guid community, Guid account, HttpContext http, CancellationToken token) =>
             ImportAsync(community, account, http, token, false));
         routes.MapPost("/{account:guid}/import", (Guid community, Guid account, HttpContext http, CancellationToken token) =>

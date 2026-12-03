@@ -6,8 +6,8 @@ internal static class CommunityBillingRecalculationWeb
     public static void Map(RouteGroupBuilder routes, RegisterAccessStore access, PostgresBillingStore store)
     {
         routes.MapGet("/periods/{period:guid}/accruals", (Guid community, Guid period, HttpContext http, CancellationToken token) =>
-            access.WithAccessAsync<IResult>(http.Request.Cookies[PlatformWeb.Cookie], community, RegisterPermission.ReadBilling,
-                async _ => Results.Ok(await store.AccrualsAsync(community, period, token)), Results.StatusCode(403), token));
+            CommunityBillingWeb.ReadCurrentAsync(access, http, community,
+                async () => Results.Ok(await store.AccrualsAsync(community, period, token)), token));
         routes.MapPost("/accruals/{accrual:guid}/recalculation/preview", (Guid community, Guid accrual, Input input,
             HttpContext http, CancellationToken token) =>
         {

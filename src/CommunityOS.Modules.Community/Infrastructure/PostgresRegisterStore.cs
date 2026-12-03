@@ -33,23 +33,23 @@ public sealed class PostgresRegisterStore(NpgsqlDataSource dataSource) : IRegist
     {
         await using var command = new NpgsqlCommand("""
             INSERT INTO community_register.subject (community_id, id, display_name)
-            SELECT @community, @owner, @name WHERE @name <> '';
+            SELECT @community, @owner, @name WHERE @name IS NOT NULL;
 
             INSERT INTO community_register.plot (community_id, id, number)
             VALUES (@community, @plot, @number);
 
             INSERT INTO community_register.ownership (community_id, plot_id, subject_id)
-            VALUES (@community, @plot, @owner);
+            SELECT @community, @plot, @owner WHERE @owner IS NOT NULL;
 
             INSERT INTO community_register.personal_account (community_id, plot_id, id, number)
             VALUES (@community, @plot, @account, @account_number);
             """, connection, transaction);
         command.Parameters.AddWithValue("community", entry.CommunityId);
-        command.Parameters.AddWithValue("owner", entry.OwnerId);
-        command.Parameters.AddWithValue("name", entry.OwnerName);
+        command.Parameters.AddWithValue("owner", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)entry.OwnerId ?? DBNull.Value);
+        command.Parameters.AddWithValue("name", NpgsqlTypes.NpgsqlDbType.Text, (object?)entry.OwnerName ?? DBNull.Value);
         command.Parameters.AddWithValue("plot", entry.PlotId);
         command.Parameters.AddWithValue("number", entry.PlotNumber);
-        command.Parameters.AddWithValue("account", Guid.CreateVersion7());
+        command.Parameters.AddWithValue("account", entry.AccountId);
         command.Parameters.AddWithValue("account_number", entry.AccountNumber);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -142,7 +142,7 @@ public sealed class PostgresRegisterStore(NpgsqlDataSource dataSource) : IRegist
             await InsertEntryAsync(connection, transaction, entry, cancellationToken);
             row.Value = sourceRow;
             plot.Value = entry.PlotId;
-            subject.Value = entry.OwnerId;
+            subject.Value = entry.OwnerId!.Value;
             await item.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -196,10 +196,10 @@ public sealed class PostgresRegisterStore(NpgsqlDataSource dataSource) : IRegist
         NpgsqlTransaction transaction, Guid communityId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT s.id, p.id, s.display_name, p.number, a.number, o.revision
+            SELECT s.id, p.id, s.display_name, p.number, a.number, a.id, o.revision
             FROM community_register.plot p
-            JOIN community_register.ownership o ON (o.community_id, o.plot_id) = (p.community_id, p.id)
-            JOIN community_register.subject s ON (s.community_id, s.id) = (o.community_id, o.subject_id)
+            LEFT JOIN community_register.ownership o ON (o.community_id, o.plot_id) = (p.community_id, p.id)
+            LEFT JOIN community_register.subject s ON (s.community_id, s.id) = (o.community_id, o.subject_id)
             JOIN community_register.personal_account a ON (a.community_id, a.plot_id) = (p.community_id, p.id)
             WHERE p.community_id = @community
             ORDER BY p.number, s.id;
@@ -209,8 +209,9 @@ public sealed class PostgresRegisterStore(NpgsqlDataSource dataSource) : IRegist
         var entries = new List<RegisterEntry>();
         while (await reader.ReadAsync(cancellationToken))
         {
-            entries.Add(new RegisterEntry(communityId, reader.GetGuid(0), reader.GetGuid(1),
-                reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetGuid(5)));
+            entries.Add(new RegisterEntry(communityId, reader.IsDBNull(0) ? null : reader.GetGuid(0), reader.GetGuid(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetGuid(6)));
         }
 
         return entries;

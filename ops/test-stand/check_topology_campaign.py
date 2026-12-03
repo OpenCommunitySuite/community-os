@@ -204,10 +204,10 @@ class Campaign:
             info = self.docker.call("GET", image_ref(images[0]["Id"]))
             ident = self.identify("image", info)
             refs = set(info.get("RepoTags") or [])
-            if refs - {self.tag} or info.get("RepoDigests"):
+            digests = set(info.get("RepoDigests") or [])
+            if refs - {self.tag} or digests - {f"{stand.PREFIX}@{ident}"}:
                 raise RuntimeError("Campaign image has unexpected references")
-            reference = self.tag if refs else ident
-            self.docker.call("DELETE", "/images/" + quote(reference, safe="") + "?noprune=true")
+            self.docker.call("DELETE", "/images/" + quote(ident, safe="") + "?noprune=true")
             if self.docker.call("GET", image_ref(ident), missing=True) is not None:
                 raise RuntimeError("Campaign image ID still exists")
         elif self.records["image"] and self.docker.call("GET", image_ref(self.records["image"]), missing=True):
@@ -238,7 +238,8 @@ class Campaign:
                 self.docker.call("DELETE", delete, missing=True)
                 if self.docker.call("GET", path, missing=True) is not None:
                     raise RuntimeError("Resource still exists")
-            except (RuntimeError, OSError, KeyError, ValueError):
+            except (RuntimeError, OSError, KeyError, ValueError) as error:
+                print(f"Cleanup check failed for {part}: {error}", file=sys.stderr)
                 issues.append(part)
         if issues:
             raise RuntimeError(f"BLOCKED: cleanup unconfirmed for {', '.join(issues)}")
@@ -263,17 +264,20 @@ class Campaign:
         name = self.name("network")
         env = info["Config"].get("Env") or []
         joins = net.get("Networks") or {}
-        if (info["Image"] != image or info["Config"].get("Image") != image
-                or host["NetworkMode"] != name or host.get("PortBindings")
-                or host.get("PublishAllPorts") or host.get("Binds") or host.get("VolumesFrom")
-                or host.get("Privileged") or host.get("Devices")
-                or any((net.get("Ports") or {}).values())
-                or (info["State"]["Running"] and set(joins) != {name})
-                or set(joins) - {name}
-                or any(item.get("NetworkID") not in ("", network_id) for item in joins.values())
-                or (info["State"]["Running"] and joins[name].get("NetworkID") != network_id)
-                or sorted(env) != sorted(expected_env)):
-            raise RuntimeError(f"Campaign container configuration changed: {part}")
+        running = info["State"]["Running"]
+        checks = {
+            "image": info["Image"] == image and info["Config"].get("Image") == image,
+            "network": host["NetworkMode"] == name and not set(joins) - {name}
+                and all(item.get("NetworkID") in (None, "", network_id) for item in joins.values())
+                and (not running or (name in joins and joins[name].get("NetworkID") == network_id)),
+            "ports": not (host.get("PortBindings") or host.get("PublishAllPorts")
+                          or any((net.get("Ports") or {}).values())),
+            "isolation": not (host.get("Binds") or host.get("VolumesFrom") or host.get("Privileged") or host.get("Devices")),
+            "environment": sorted(env) == sorted(expected_env),
+        }
+        invalid = [key for key, valid in checks.items() if not valid]
+        if invalid:
+            raise RuntimeError(f"Campaign container configuration changed: {part} ({', '.join(invalid)})")
         mounts = [(m["Type"], m.get("Name"), m["Destination"], m["RW"]) for m in info["Mounts"]]
         if mounts != [("volume", self.name(volume), target, True)]:
             raise RuntimeError(f"Unexpected campaign volume attachment: {part}")
@@ -464,6 +468,9 @@ def operate(args):
                     run_scenario(argparse.Namespace(scenario=name, login=LOGIN, node=args.node), campaign=campaign)
                     plain_path(directory / (name + ".png")).stat()
             print(f"Free bytes before cleanup [root, data]: {campaign.space()}", flush=True)
+        except Exception as error:
+            print(f"Campaign stopped: {error}", file=sys.stderr)
+            raise
         finally:
             with measured("Cleanup"):
                 campaign.cleanup()

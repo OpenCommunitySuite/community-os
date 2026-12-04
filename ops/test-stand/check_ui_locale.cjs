@@ -19,6 +19,38 @@ async function change(page, lang) {
   await page.waitForFunction(lang => document.documentElement.lang === lang, lang);
 }
 
+async function narrow(page, description) {
+  const { viewport, scroll } = await page.evaluate(() => ({
+    viewport: innerWidth, scroll: document.documentElement.scrollWidth,
+  }));
+  assert.equal(viewport, 360, description + ' viewport');
+  assert.ok(scroll <= viewport, description + ' scroll width: ' + scroll);
+  return viewport + '/' + scroll;
+}
+
+async function tabToLocale(page, next, name, lang) {
+  await next.focus();
+  await page.keyboard.press('Shift+Tab');
+  const picker = page.getByRole('combobox', { name, exact: true });
+  assert.equal(await picker.inputValue(), lang);
+  assert.ok(await picker.evaluate(el => el === document.activeElement), name + ' keyboard focus');
+  return picker.elementHandle();
+}
+
+async function retainedLocale(page, handle, name, lang, title, description, requests, before) {
+  await language(page, lang, title);
+  const picker = page.getByRole('combobox', { name, exact: true });
+  assert.equal(await picker.inputValue(), lang);
+  assert.ok(await picker.evaluate((el, old) => el === old && el === document.activeElement, handle),
+    description + ' same focused element');
+  await handle.dispose();
+  const size = await narrow(page, description);
+  // Observe beyond the locale render after settling the page before the switch.
+  await page.waitForTimeout(500);
+  assert.equal(requests.length - before, 0, description + ' additional requests');
+  return size;
+}
+
 async function submit(page, selector, path, status) {
   const response = page.waitForResponse(res => new URL(res.url()).pathname === path &&
     res.request().method() === 'POST');
@@ -146,9 +178,14 @@ async function main(browser) {
   assert.equal(await picker.evaluate(el => el === document.activeElement), true, 'initial keyboard focus');
   await page.locator('#displayName').fill('Synthetic L1 creation');
   const requestId = await page.locator('#requestId').inputValue();
+  const platformUkSize = await narrow(page, 'Platform uk');
+  await page.waitForLoadState('networkidle');
+  const nextPlatformControl = page.locator('#account-login');
   const requests = [];
   const collect = request => requests.push(request.method());
   page.on('request', collect);
+  const beforePlatformRu = requests.length;
+  const platformUkPicker = await tabToLocale(page, nextPlatformControl, 'Мова', 'uk');
   await picker.focus();
   await picker.press('ArrowDown');
   await language(page, 'ru', 'Создание сообщества');
@@ -157,8 +194,22 @@ async function main(browser) {
   assert.equal(await page.locator('#requestId').inputValue(), requestId);
   assert.equal(await page.locator('#displayName').inputValue(), 'Synthetic L1 creation');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'narrow Platform');
+  const platformRuSize = await retainedLocale(page, platformUkPicker, 'Язык', 'ru', 'Создание сообщества',
+    'Platform uk -> ru', requests, beforePlatformRu);
+  console.log('PASS: Platform uk -> ru; widths uk=' + platformUkSize + ', ru=' + platformRuSize +
+    '; same focus, draft, requestId; extra requests=0');
+  const beforePlatformUk = requests.length;
+  const platformRuPicker = await tabToLocale(page, nextPlatformControl, 'Язык', 'ru');
+  await page.keyboard.press('ArrowUp');
+  const platformBackSize = await retainedLocale(page, platformRuPicker, 'Мова', 'uk', 'Створення спільноти',
+    'Platform ru -> uk', requests, beforePlatformUk);
+  assert.equal(await page.locator('#requestId').inputValue(), requestId);
+  assert.equal(await page.locator('#displayName').inputValue(), 'Synthetic L1 creation');
+  console.log('PASS: Platform ru -> uk; widths ru=' + platformRuSize + ', uk=' + platformBackSize +
+    '; same focus, draft, requestId; extra requests=0');
   assert.deepEqual(requests, [], 'changing language sends no requests');
   page.off('request', collect);
+  await change(page, 'ru');
   assert.deepEqual(await page.evaluate(() => Object.entries(localStorage)), [[key, 'ru']]);
   await page.reload();
   await language(page, 'ru', 'Создание сообщества');
@@ -187,9 +238,33 @@ async function main(browser) {
   await page.locator('section div[lang=uk]').first().waitFor();
   await page.locator('input[name=plotNumber]').fill('Draft L1');
   await page.getByRole('searchbox').fill('L1');
+  assert.equal(await (await history).finished(), null, 'register history response finished');
+  await page.waitForLoadState('networkidle');
+  const registerRuSize = await narrow(page, 'register ru with open draft');
   const registerRequests = [];
   const collectRegister = request => registerRequests.push(request.method());
   page.on('request', collectRegister);
+  let previousSize = registerRuSize;
+  for (const [from, fromName, fromLink, arrow, to, toName, title, communityName] of [
+    ['ru', 'Язык реестра', 'Вход в учётную запись', 'ArrowUp',
+      'uk', 'Мова реєстру', 'Реєстр громади', 'Громада'],
+    ['uk', 'Мова реєстру', 'Вхід до облікового запису', 'ArrowDown',
+      'ru', 'Язык реестра', 'Реестр сообщества', 'Сообщество'],
+  ]) {
+    const description = 'register ' + from + ' -> ' + to;
+    const before = registerRequests.length;
+    const registerPicker = await tabToLocale(page, page.getByRole('link', { name: fromLink, exact: true }),
+      fromName, from);
+    await page.keyboard.press(arrow);
+    const size = await retainedLocale(page, registerPicker, toName, to, title, description, registerRequests, before);
+    assert.equal(await page.locator('input[name=plotNumber]').inputValue(), 'Draft L1');
+    assert.equal(await page.getByRole('searchbox').inputValue(), 'L1');
+    assert.equal(await page.getByRole('combobox', { name: communityName, exact: true }).inputValue(), community);
+    await owner.waitFor();
+    console.log('PASS: ' + description + '; widths ' + from + '=' + previousSize + ', ' + to + '=' + size +
+      '; same focus, draft, community, search; extra requests=0');
+    previousSize = size;
+  }
   await change(page, 'uk');
   await language(page, 'uk', 'Реєстр громади');
   await page.getByText('Як додати й знайти ділянку', { exact: true }).waitFor();

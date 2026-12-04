@@ -13,6 +13,8 @@ import { OneOff } from './one-off';
 import { Payments, type PaymentWorkspace } from './payments';
 import { Bank } from './bank';
 import { FinanceHelp } from './finance-help';
+import { catalogFor } from './locale';
+import { LocalePicker, useDocumentLocale, useLocale } from './locale-picker';
 import { registerCopy } from './register-copy';
 
 type Community = { id: string; name: string; canRead: boolean; canAdd: boolean; canPrepareImport: boolean;
@@ -36,17 +38,18 @@ function Register() {
   const activeCommunity = useRef('');
   const [entries, setEntries] = useState<Entry[]>([]);
   const [ownerMode, setOwnerMode] = useState<OwnerMode>('new');
-  const [language, setLanguage] = useState<'uk' | 'ru'>('uk');
+  const { locale, chooseLocale } = useLocale();
+  const { lang, copy } = catalogFor(registerCopy, locale);
+  useDocumentLocale(lang, copy.heading);
   const [query, setQuery] = useState('');
   const [message, setMessage] = useState<keyof typeof registerCopy.uk>();
   const [pending, setPending] = useState(false);
   const [historyPlot, setHistoryPlot] = useState('');
   const community = communities.find(item => item.id === selected);
-  const copy = registerCopy[language];
   const owners = [...new Map(entries.flatMap(entry => entry.ownerId === null ? [] : [[entry.ownerId, entry] as const])).values()];
-  const needle = query.trim().toLocaleLowerCase(language);
+  const needle = query.trim().toLowerCase();
   const visibleEntries = entries.filter(entry => [entry.plotNumber, entry.accountNumber, entry.ownerName]
-    .some(value => value?.toLocaleLowerCase(language).includes(needle)));
+    .some(value => value?.toLowerCase().includes(needle)));
 
   useEffect(() => {
     fetch('/community/register/communities').then(async response => {
@@ -131,14 +134,9 @@ function Register() {
   }
 
   return <>
-    <section lang={language}>
+    <section lang={lang}>
     <h1>{copy.heading}</h1>
-    <label>{copy.language}{' '}
-      <select value={language} onChange={event => setLanguage(event.target.value === 'ru' ? 'ru' : 'uk')}>
-        <option value="uk" lang="uk">Українська</option>
-        <option value="ru" lang="ru">Русский</option>
-      </select>
-    </label>
+    <LocalePicker label={copy.language} locale={locale} onChange={chooseLocale} />
     <p><a href="/platform/">{copy.signInLink}</a></p>
     {communities.length > 0 && <label>{copy.community}{' '}
       <select value={selected} disabled={pending} onChange={event => void select(event.target.value)}>
@@ -164,7 +162,8 @@ function Register() {
     {community && (community.canAdd || community.canRead) && <details>
       <summary>{copy.help}</summary>
       <h2>{copy.guide}</h2>
-      <ol>{copy.steps.map(step => <li key={step}>{step}</li>)}</ol>
+      <ol>{copy.steps.map((step, index) => <li key={index}>{step}</li>)}</ol>
+      <p>{copy.languageHelp}</p>
     </details>}
     {community?.canAdd && <form onSubmit={event => void add(event)}>
       <fieldset disabled={pending}>
@@ -186,8 +185,9 @@ function Register() {
         <button>{copy.add}</button>
       </fieldset>
     </form>}
-    <p role="status">{message && copy[message]}</p>
+    <p role="status">{message && (copy[message] ?? copy.requestFailed)}</p>
     </section>
+    <div lang="uk">
     {community?.canPrepareImport && <ImportPreparation key={community.id} community={community.id} />}
     {community?.canApproveImport && <ImportApproval key={community.id} community={community.id} />}
     {community?.canReadElectricity && <Electricity key={community.id} community={community.id}
@@ -217,6 +217,7 @@ function Register() {
       <Bank key={'bank:' + community.id} community={community.id}
         canImport={community.canImportBank} canRecognize={community.canRecognizeBank} />
     </FinanceHelp>}
+    </div>
   </>;
 }
 

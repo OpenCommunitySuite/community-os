@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const readline = require('node:readline');
 
 (async () => {
-  const origin = 'https://127.0.0.1:5543';
+  const origin = process.env.STAND_PROBE_ORIGIN || 'https://127.0.0.1:5543';
+  assert.match(origin, /^https:\/\/127\.0\.0\.1:\d{1,5}$/);
   const community = process.env.STAND_COMMUNITY;
   const checkStreetBalance = process.env.STAND_WATER_STREET_BALANCE === 'true';
   const secondDate = checkStreetBalance ? '2026-01-04' : '2026-01-02';
@@ -33,7 +34,7 @@ const readline = require('node:readline');
     await page.goto(origin + '/community/');
     assert.equal((await (await communitiesReply).json()).find(item => item.id === community)?.canSetupWater, true);
     const pointsReply = page.waitForResponse(response => response.url().endsWith(base + '/points'));
-    await page.locator('select').first().selectOption(community);
+    await page.getByRole('combobox', { name: 'Громада', exact: true }).selectOption(community);
     const points = await (await pointsReply).json();
     assert.equal(points.length, 4);
     const root = points.find(point => point.designation === 'Root');
@@ -141,7 +142,7 @@ const readline = require('node:readline');
     assert.deepEqual(await get(endpoint + '/dates'), [secondDate, '2026-01-01']);
     await page.reload();
     const loaded = page.waitForResponse(response => response.url().endsWith(base + '/points'));
-    await page.locator('select').first().selectOption(community);
+    await page.getByRole('combobox', { name: 'Громада', exact: true }).selectOption(community);
     await loaded;
     await tree.locator(':scope > summary').click();
     assert.equal(await tree.getByRole('group', { name: 'Нова версія дерева води', exact: true }).count(), 0);

@@ -47,6 +47,6 @@ export function AccountStatement({ community, today, debts, payerNames, account,
     {statement}
     {selected && <button type="button" onClick={() => openDebts(account)}>Відкрити заборгованість у реєстрі</button>}
     {selected && <button type="button" onClick={() => window.print()}>Друкувати виписку</button>}
-    {selected && createPortal(<article id="account-statement-print">{statement}</article>, document.body)}
+    {selected && createPortal(<article id="account-statement-print" lang="uk">{statement}</article>, document.body)}
   </details>;
 }

@@ -26,3 +26,5 @@ ENV Platform__FrontendDirectory=/app/platform HOME=/state
 USER $APP_UID
 ENTRYPOINT ["dotnet"]
 CMD ["/app/web/CommunityOS.Web.dll"]
+ARG STAND_CAMPAIGN_ID
+LABEL org.communityos.stand.campaign=$STAND_CAMPAIGN_ID
